@@ -102,6 +102,18 @@ poll, keeps the lease fresh, so a long wait is safe."
   :type 'integer
   :group 'magnus-bridge)
 
+(defcustom magnus-bridge-submit-settle 0.1
+  "Seconds between typed text and the return that submits it.
+Claude Code's paste detection folds a return that arrives glued to the
+text burst INTO the composer as a newline — the message sits typed but
+unsent until the NEXT delivery's return flushes both (found live,
+2026-07-28, quick-wolf's window).  The tmux transport never hits this
+because its text and Enter are two separate tmux invocations with
+inherent inter-process latency; this settle is that same gap, made
+explicit."
+  :type 'number
+  :group 'magnus-bridge)
+
 ;;; Injectable seams --------------------------------------------------------
 
 (defvar magnus-bridge-roster-function
@@ -672,12 +684,18 @@ the daemon the dialog tail so it raises a phone card instead of typing."
 
 (defun magnus-bridge--default-type (buffer string kind)
   "Type STRING into BUFFER's vterm per KIND (`text', `key' or `escape').
-Escape sends a terminal escape; anything else sends STRING then return."
+Escape sends a terminal escape; anything else sends STRING, sleeps
+`magnus-bridge-submit-settle', then sends return as its OWN keypress —
+glued together, the terminal app's paste detection eats the return as a
+composer newline and the message sits typed-but-unsent.  `sleep-for'
+rather than `sit-for' so no timer (the drain loop included) can
+re-enter between the text and its submit."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (if (eq kind 'escape)
           (vterm-send-escape)
         (vterm-send-string string)
+        (sleep-for magnus-bridge-submit-settle)
         (vterm-send-return)))))
 
 (defun magnus-bridge--ack (ids gen)

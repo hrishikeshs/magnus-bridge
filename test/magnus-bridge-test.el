@@ -377,6 +377,32 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
   (should (string= "freshtoken" magnus-bridge--token))
   (should (mbct--find "hello")))
 
+(mbct-deftest magnus-bridge-test-default-typist-settles-before-return
+  ;; The submitting return must arrive as its OWN keypress, after the text
+  ;; burst settles.  Glued together, Claude Code's paste detection eats the
+  ;; return as a composer newline: the message sits typed-but-unsent until
+  ;; the NEXT delivery flushes both (found live, 2026-07-28).  The stub
+  ;; typist used everywhere else in this suite can never catch this — the
+  ;; default typist's timing IS the behavior under test.
+  (let ((calls nil))
+    (cl-letf (((symbol-function 'vterm-send-string)
+               (lambda (s &optional _paste) (push (list 'string (float-time)) calls) s))
+              ((symbol-function 'vterm-send-return)
+               (lambda () (push (list 'return (float-time)) calls)))
+              ((symbol-function 'vterm-send-escape)
+               (lambda () (push (list 'escape (float-time)) calls))))
+      (with-temp-buffer
+        (magnus-bridge--default-type (current-buffer) "hello wolf" 'text))
+      (setq calls (nreverse calls))
+      (should (equal (mapcar #'car calls) '(string return)))
+      (should (>= (- (cadr (nth 1 calls)) (cadr (nth 0 calls)))
+                  (* 0.9 magnus-bridge-submit-settle)))
+      ;; Escape stays a lone keypress: no trailing return to mis-submit.
+      (setq calls nil)
+      (with-temp-buffer
+        (magnus-bridge--default-type (current-buffer) "" 'escape))
+      (should (equal (mapcar #'car calls) '(escape))))))
+
 (provide 'magnus-bridge-test)
 
 ;;; magnus-bridge-test.el ends here
