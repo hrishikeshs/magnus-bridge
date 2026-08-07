@@ -403,6 +403,55 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
         (magnus-bridge--default-type (current-buffer) "" 'escape))
       (should (equal (mapcar #'car calls) '(escape))))))
 
+(mbct-deftest magnus-bridge-test-text-routes-through-magnus-terminal-fifo
+  ;; One typist per terminal: when Magnus exposes its FIFO boundary, TEXT
+  ;; deliveries go through it — no raw vterm writes, no settle — ending the
+  ;; two-writer race (magnus PR #7 review, terminal-FIFO × settle window).
+  ;; submitted/queued both transfer custody; nil = undelivered marker.
+  (let ((calls nil) (vterm-calls nil))
+    (cl-letf (((symbol-function 'magnus-terminal-try-submit)
+               (lambda (instance text &rest _)
+                 (push (cons instance text) calls) 'submitted))
+              ((symbol-function 'magnus-instances-active-list)
+               (lambda () '(fake-inst)))
+              ((symbol-function 'magnus-instance-buffer)
+               (lambda (_i) (current-buffer)))
+              ((symbol-function 'vterm-send-string)
+               (lambda (&rest a) (push a vterm-calls)))
+              ((symbol-function 'vterm-send-return)
+               (lambda () (push 'return vterm-calls)))
+              ((symbol-function 'vterm-send-escape)
+               (lambda () (push 'escape vterm-calls))))
+      (with-temp-buffer
+        (should (eq t (magnus-bridge--default-type (current-buffer) "hello" 'text)))
+        (should (equal calls (list (cons 'fake-inst "hello"))))
+        (should-not vterm-calls)
+        ;; The boundary refusing (nil) becomes the dispatcher's no-ack marker.
+        (cl-letf (((symbol-function 'magnus-terminal-try-submit)
+                   (lambda (&rest _) nil)))
+          (should (eq 'magnus-bridge-undelivered
+                      (magnus-bridge--default-type (current-buffer) "again" 'text))))
+        ;; KEY deliveries stay on the direct vterm path even with the FIFO
+        ;; present — single whitelisted keys answer open dialogs.
+        (magnus-bridge--default-type (current-buffer) "1" 'key)
+        (should (member 'return vterm-calls))))))
+
+(mbct-deftest magnus-bridge-test-dispatch-honors-undelivered-marker
+  ;; 'magnus-bridge-undelivered from the typist = do not ack (daemon
+  ;; redelivers).  A stub returning nil keeps the old typed-and-ack meaning,
+  ;; so every pre-existing type-function stub stays valid.
+  (cl-letf (((symbol-function 'magnus-bridge--flagged-p) (lambda (_) nil)))
+    (with-temp-buffer
+      (let ((magnus-bridge-type-function
+             (lambda (&rest _) 'magnus-bridge-undelivered)))
+        (should-not (magnus-bridge--dispatch
+                     (list :buffer (current-buffer) :instance-id "i1")
+                     "hello" nil)))
+      (let ((magnus-bridge-type-function (lambda (&rest _) nil)))
+        (should (magnus-bridge--dispatch
+                 (list :buffer (current-buffer) :instance-id "i1")
+                 "hello" nil))))))
+
 (provide 'magnus-bridge-test)
 
 ;;; magnus-bridge-test.el ends here

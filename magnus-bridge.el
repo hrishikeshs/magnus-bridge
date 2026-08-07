@@ -70,6 +70,10 @@
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
 (declare-function vterm-send-return "vterm")
 (declare-function vterm-send-escape "vterm")
+;; Magnus ≥ the review-lineage release exposes its terminal FIFO boundary;
+;; older Magnus simply lacks the function and we fall back to direct typing.
+(declare-function magnus-terminal-try-submit "magnus-terminal"
+                  (instance text &rest keys))
 
 ;; Magnus's attention set — the advisory "is a dialog open" signal.  Only
 ;; ever read through `boundp', so an unbound value simply means "not open".
@@ -675,28 +679,57 @@ the daemon the dialog tail so it raises a phone card instead of typing."
      ((and (stringp text) (not (string-empty-p text)))
       (if (magnus-bridge--flagged-p iid)
           nil
-        (magnus-bridge--type buffer text 'text) t))
+        ;; The typist may report that custody was NOT taken
+        ;; (`magnus-bridge-undelivered' — e.g. Magnus's terminal FIFO refused
+        ;; the submit): return nil so the delivery stays unacked and the
+        ;; daemon's durable mailbox redelivers it later.  Any OTHER return —
+        ;; including nil from test stubs — keeps the old typed-and-ack meaning.
+        (not (eq (magnus-bridge--type buffer text 'text)
+                 'magnus-bridge-undelivered))))
      (t nil))))
 
 (defun magnus-bridge--type (buffer string kind)
   "Type STRING into BUFFER as KIND via `magnus-bridge-type-function'."
   (funcall magnus-bridge-type-function buffer string kind))
 
+(defun magnus-bridge--buffer-instance (buffer)
+  "Return the Magnus instance whose terminal buffer is BUFFER, if any."
+  (and (fboundp 'magnus-instances-active-list)
+       (cl-find-if (lambda (instance)
+                     (eq (magnus-instance-buffer instance) buffer))
+                   (magnus-instances-active-list))))
+
 (defun magnus-bridge--default-type (buffer string kind)
   "Type STRING into BUFFER's vterm per KIND (`text', `key' or `escape').
-Escape sends a terminal escape; anything else sends STRING, sleeps
-`magnus-bridge-submit-settle', then sends return as its OWN keypress —
-glued together, the terminal app's paste detection eats the return as a
-composer newline and the message sits typed-but-unsent.  `sleep-for'
-rather than `sit-for' so no timer (the drain loop included) can
-re-enter between the text and its submit."
+TEXT deliveries prefer Magnus's terminal FIFO boundary
+\(`magnus-terminal-try-submit') when this Magnus has one: ONE typist per
+terminal ends the two-writer race between bridge deliveries and Magnus's
+timer-driven terminal queue, and its bracketed-paste composer transaction
+supersedes this module's hand-rolled settle.  Custody per its contract:
+`submitted' — done; `queued' — Magnus owns completing the Return and the
+caller must NOT replay, so both count as delivered; nil — nothing was
+accepted, so return `magnus-bridge-undelivered' and the dispatcher leaves
+the delivery unacked for the daemon's durable-mailbox redelivery.
+KEY and ESCAPE deliveries (single whitelisted keys into open dialogs) and
+pre-FIFO Magnus stay on the direct path: escape alone; otherwise STRING,
+a `magnus-bridge-submit-settle' sleep (`sleep-for', so no timer — the
+FIFO's included — re-enters mid-keystroke), then return as its OWN
+keypress — glued together, the terminal app's paste detection eats the
+return as a composer newline and the message sits typed-but-unsent."
   (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (if (eq kind 'escape)
-          (vterm-send-escape)
-        (vterm-send-string string)
-        (sleep-for magnus-bridge-submit-settle)
-        (vterm-send-return)))))
+    (let ((instance (and (eq kind 'text)
+                         (fboundp 'magnus-terminal-try-submit)
+                         (magnus-bridge--buffer-instance buffer))))
+      (if instance
+          (if (magnus-terminal-try-submit instance string)
+              t
+            'magnus-bridge-undelivered)
+        (with-current-buffer buffer
+          (if (eq kind 'escape)
+              (vterm-send-escape)
+            (vterm-send-string string)
+            (sleep-for magnus-bridge-submit-settle)
+            (vterm-send-return)))))))
 
 (defun magnus-bridge--ack (ids gen)
   "Acknowledge delivery IDS for GEN (fire-and-forget; ack is idempotent)."
