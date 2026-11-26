@@ -14,7 +14,7 @@
 
 ;;; Commentary:
 
-;; magnus-bridge hosts Magnus-managed Claude Code agents on the separate
+;; magnus-bridge hosts Magnus-managed Claude Code and Codex agents on the separate
 ;; bridge daemon.  The daemon owns the phone app, identity, history,
 ;; delivery, and prompt semantics; this package only adapts live Magnus
 ;; vterms to its remote transport.  One daemon, one phone app, N
@@ -65,6 +65,7 @@
 (declare-function magnus-instance-session-id "magnus-instances" (instance))
 (declare-function magnus-instance-buffer "magnus-instances" (instance))
 (declare-function magnus-instance-provider "magnus-instances" (instance))
+(declare-function magnus-codex-trace-file "magnus-provider-codex" (instance))
 
 ;; Late-bound vterm API (default typist only).
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
@@ -141,6 +142,13 @@ CALLBACK is invoked asynchronously with (CODE BODY-ALIST): CODE is the
 integer HTTP status, or nil on a connection failure.  Tests rebind this
 to drive the client without a network.")
 
+(defvar magnus-bridge-codex-trace-file-function
+  'magnus-bridge--default-codex-trace-file
+  "Function returning the current rollout JSONL file for a Codex contact.
+Called with one hosted-contact plist and returns a file name or nil.  The
+default resolves the contact's Magnus instance and asks the Codex provider.
+Tests rebind it to deterministic scratch rollouts.")
+
 ;;; Fixed limits ------------------------------------------------------------
 
 (defconst magnus-bridge--approve-keys '("1" "2" "3" "y" "n" "esc")
@@ -215,6 +223,12 @@ mis-maps to the wrong instance.")
 
 (defvar magnus-bridge--typed-count 0
   "How many deliveries this client has typed since connect.")
+
+(defvar magnus-bridge--codex-sent-count 0
+  "How many final Codex replies this client has forwarded since connect.")
+
+(defvar magnus-bridge--codex-states (make-hash-table :test #'equal)
+  "Per-contact Codex rollout cursors, queues, pending sends, and seen turns.")
 
 ;;; Lockfile ----------------------------------------------------------------
 
@@ -330,7 +344,7 @@ Each plist carries identity, provider, session, directory, and buffer."
   (let ((sid (plist-get agent :session-id))
         (dir (plist-get agent :directory))
         (provider (or (plist-get agent :provider) 'claude)))
-    (and (eq provider 'claude)
+    (and (memq provider '(claude codex))
          (stringp sid) (not (string-empty-p sid))
          (stringp dir) (not (string-empty-p dir)))))
 
@@ -338,8 +352,8 @@ Each plist carries identity, provider, session, directory, and buffer."
   "Return a concise reason AGENT cannot use terminal protocol v1."
   (let ((provider (or (plist-get agent :provider) 'claude)))
     (cond
-     ((not (eq provider 'claude))
-      (format "provider `%s' needs a semantic transport" provider))
+     ((not (memq provider '(claude codex)))
+      (format "provider `%s' is unsupported" provider))
      ((not (and (stringp (plist-get agent :session-id))
                 (not (string-empty-p (plist-get agent :session-id)))))
       "no session ID")
@@ -482,6 +496,10 @@ never binds to the wrong instance."
                                          :name (alist-get 'name resp)
                                          :instance-id
                                          (plist-get agent :instance-id)
+                                         :provider
+                                         (or (plist-get agent :provider) 'claude)
+                                         :session-id
+                                         (plist-get agent :session-id)
                                          :buffer (plist-get agent :buffer)
                                          :signature
                                          (magnus-bridge--agent-signature
@@ -490,6 +508,7 @@ never binds to the wrong instance."
                   magnus-bridge--ttl (or (alist-get 'ttl_s body) 30)
                   magnus-bridge--lease-since (float-time)
                   magnus-bridge--backoff magnus-bridge--backoff-min)
+            (magnus-bridge--sync-codex-states)
             (magnus-bridge--start-attest gen)
             (magnus-bridge--drain gen)
             (message "magnus-bridge: connected, hosting %d agent%s (ttl %ds)"
@@ -503,6 +522,208 @@ never binds to the wrong instance."
                     magnus-bridge-mode nil)
               (message "magnus-bridge: update bridge for remote transport"))
           (magnus-bridge--schedule-retry gen))))))
+
+;;; Codex completion forwarding --------------------------------------------
+
+(defun magnus-bridge--default-codex-trace-file (contact)
+  "Return the current rollout JSONL file for Codex CONTACT, or nil."
+  (when (fboundp 'magnus-codex-trace-file)
+    (when-let ((instance
+                (magnus-bridge--buffer-instance
+                 (plist-get contact :buffer))))
+      (magnus-codex-trace-file instance))))
+
+(defun magnus-bridge--codex-trace-file (contact)
+  "Resolve CONTACT's rollout through the injectable Codex trace seam."
+  (ignore-errors
+    (funcall magnus-bridge-codex-trace-file-function contact)))
+
+(defun magnus-bridge--codex-file-size (file)
+  "Return FILE's byte size, or nil when FILE is not currently readable."
+  (when (and (stringp file) (file-readable-p file))
+    (file-attribute-size (file-attributes file))))
+
+(defun magnus-bridge--new-codex-state (contact)
+  "Build a no-replay rollout cursor for Codex CONTACT.
+An already-existing file starts at EOF.  When no file exists yet, the first
+file that appears is a new session rollout and is consumed from byte zero."
+  (let* ((file (magnus-bridge--codex-trace-file contact))
+         (size (and file (magnus-bridge--codex-file-size file))))
+    (list :session-id (plist-get contact :session-id)
+          :file (and size file)
+          :offset size
+          :carry ""
+          :queue nil
+          :pending nil
+          :seen nil)))
+
+(defun magnus-bridge--sync-codex-states ()
+  "Reconcile rollout state with the currently hosted Codex contacts.
+Existing cursors survive a lease re-hello so a reply completed during the
+short reconnect is not skipped.  Pending HTTP calls are released for retry;
+their generation guards make their late callbacks harmless."
+  (let ((live-ids nil) (remove-ids nil))
+    (dolist (contact magnus-bridge--contacts)
+      (when (eq (plist-get contact :provider) 'codex)
+        (let* ((id (plist-get contact :id))
+               (session-id (plist-get contact :session-id))
+               (state (gethash id magnus-bridge--codex-states)))
+          (push id live-ids)
+          (if (and state
+                   (equal session-id (plist-get state :session-id)))
+              (puthash id (plist-put state :pending nil)
+                       magnus-bridge--codex-states)
+            (puthash id (magnus-bridge--new-codex-state contact)
+                     magnus-bridge--codex-states)))))
+    (maphash (lambda (id _state)
+               (unless (member id live-ids) (push id remove-ids)))
+             magnus-bridge--codex-states)
+    (dolist (id remove-ids) (remhash id magnus-bridge--codex-states))))
+
+(defun magnus-bridge--codex-read-bytes (file offset)
+  "Return FILE bytes from OFFSET to the current EOF, or nil on failure."
+  (condition-case nil
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally file nil offset nil)
+        (buffer-string))
+    (file-error nil)))
+
+(defun magnus-bridge--codex-completion (line)
+  "Parse JSONL LINE and return a final Codex completion plist, or nil."
+  (let ((entry (ignore-errors
+                 (json-parse-string
+                  (decode-coding-string (string-remove-suffix "\r" line) 'utf-8)
+                  :object-type 'alist :array-type 'list))))
+    (when (equal (alist-get 'type entry) "event_msg")
+      (let* ((payload (alist-get 'payload entry))
+             (turn-id (alist-get 'turn_id payload))
+             (text (alist-get 'last_agent_message payload)))
+        (when (and (equal (alist-get 'type payload) "task_complete")
+                   (stringp turn-id) (not (string-empty-p turn-id))
+                   (stringp text) (not (string-empty-p (string-trim text))))
+          (list :turn-id turn-id :text text))))))
+
+(defun magnus-bridge--codex-known-turn-p (state turn-id)
+  "Return non-nil when STATE already owns TURN-ID in any delivery phase."
+  (or (member turn-id (plist-get state :seen))
+      (member turn-id (plist-get state :pending))
+      (cl-find turn-id (plist-get state :queue)
+               :key (lambda (item) (plist-get item :turn-id))
+               :test #'equal)))
+
+(defun magnus-bridge--codex-enqueue-lines (state lines)
+  "Add new task-complete records from JSONL LINES to STATE's queue."
+  (dolist (line lines state)
+    (when-let ((completion (magnus-bridge--codex-completion line)))
+      (unless (magnus-bridge--codex-known-turn-p
+               state (plist-get completion :turn-id))
+        (setq state
+              (plist-put state :queue
+                         (append (plist-get state :queue)
+                                 (list completion))))))))
+
+(defun magnus-bridge--codex-consume (state chunk)
+  "Consume appended unibyte CHUNK into STATE, retaining a partial JSONL line."
+  (let* ((data (concat (or (plist-get state :carry) "") chunk))
+         (last-newline (cl-position ?\n data :from-end t)))
+    (if (null last-newline)
+        (plist-put state :carry data)
+      (let ((lines (split-string (substring data 0 last-newline) "\n" t)))
+        (setq state (plist-put state :carry
+                               (substring data (1+ last-newline))))
+        (magnus-bridge--codex-enqueue-lines state lines)))))
+
+(defun magnus-bridge--codex-mark-sent (state turn-id)
+  "Move TURN-ID from STATE's pending queue into its bounded seen ring."
+  (let ((seen (cons turn-id (delete turn-id (plist-get state :seen)))))
+    (when (> (length seen) magnus-bridge--seen-cap)
+      (setcdr (nthcdr (1- magnus-bridge--seen-cap) seen) nil))
+    (setq state (plist-put state :seen seen))
+    (setq state (plist-put state :pending
+                           (delete turn-id (plist-get state :pending))))
+    (plist-put state :queue
+               (cl-remove turn-id (plist-get state :queue)
+                          :key (lambda (item) (plist-get item :turn-id))
+                          :test #'equal))))
+
+(defun magnus-bridge--codex-send-result (gen contact-id turn-id code)
+  "Reconcile one Codex send for GEN, CONTACT-ID and TURN-ID with HTTP CODE."
+  (when (= gen magnus-bridge--generation)
+    (when-let ((state (gethash contact-id magnus-bridge--codex-states)))
+      (if (eql code 200)
+          (progn
+            (puthash contact-id
+                     (magnus-bridge--codex-mark-sent state turn-id)
+                     magnus-bridge--codex-states)
+            (cl-incf magnus-bridge--codex-sent-count))
+        ;; Keep the durable rollout-derived queue entry.  Releasing only the
+        ;; pending marker lets the next heartbeat retry after a daemon restart
+        ;; or transient localhost failure without rereading provider history.
+        (puthash contact-id
+                 (plist-put state :pending
+                            (delete turn-id (plist-get state :pending)))
+                 magnus-bridge--codex-states)))))
+
+(defun magnus-bridge--flush-codex-queue (contact gen)
+  "Forward queued final replies for Codex CONTACT under generation GEN."
+  (let* ((id (plist-get contact :id))
+         (state (gethash id magnus-bridge--codex-states)))
+    ;; One in flight per contact.  `url-retrieve' callbacks may complete out
+    ;; of order, so posting the whole queue concurrently can invert two final
+    ;; replies on the phone even though the rollout itself is ordered.
+    (when (and state (null (plist-get state :pending)))
+      (when-let ((item (car (plist-get state :queue))))
+        (let ((turn-id (plist-get item :turn-id)))
+          (setq state (plist-put state :pending (list turn-id)))
+          (puthash id state magnus-bridge--codex-states)
+          (magnus-bridge--request
+           "POST" "/local/send"
+           (list :contact id :text (plist-get item :text))
+           (lambda (code _body)
+             (magnus-bridge--codex-send-result
+              gen id turn-id code))))))))
+
+(defun magnus-bridge--poll-codex-contact (contact gen)
+  "Read and forward new final completions for Codex CONTACT under GEN."
+  (let* ((id (plist-get contact :id))
+         (state (or (gethash id magnus-bridge--codex-states)
+                    (magnus-bridge--new-codex-state contact)))
+         (file (magnus-bridge--codex-trace-file contact))
+         (size (and file (magnus-bridge--codex-file-size file))))
+    (puthash id state magnus-bridge--codex-states)
+    (when size
+      (let* ((same-file (equal file (plist-get state :file)))
+             (old-offset (plist-get state :offset))
+             (truncated (and same-file (integerp old-offset)
+                             (> old-offset size)))
+             (reset-stream (or (not same-file) truncated))
+             (offset (if (and same-file (integerp old-offset)
+                              (<= old-offset size))
+                         old-offset
+                       0))
+             (chunk (and (< offset size)
+                         (magnus-bridge--codex-read-bytes file offset))))
+        (when reset-stream
+          (setq state (plist-put state :file file))
+          (setq state (plist-put state :carry ""))
+          (setq state (plist-put state :offset offset)))
+        (when chunk
+          ;; Advance by bytes actually read, not by a pre-read stat: Codex may
+          ;; append concurrently, and the next tick must begin exactly where
+          ;; this literal read ended.
+          (setq state (plist-put state :offset (+ offset (length chunk))))
+          (setq state (magnus-bridge--codex-consume state chunk))
+          (puthash id state magnus-bridge--codex-states))))
+    (magnus-bridge--flush-codex-queue contact gen)))
+
+(defun magnus-bridge--poll-codex-completions (gen)
+  "Poll every hosted Codex rollout for final replies under generation GEN."
+  (when (and magnus-bridge--connected
+             (= gen magnus-bridge--generation))
+    (dolist (contact magnus-bridge--contacts)
+      (when (eq (plist-get contact :provider) 'codex)
+        (magnus-bridge--poll-codex-contact contact gen)))))
 
 ;;; Attest ------------------------------------------------------------------
 
@@ -540,6 +761,7 @@ never binds to the wrong instance."
         ;; offline daemon-side as the old lease dies — the designed
         ;; lifecycle, since the protocol has no goodbye verb.
         (magnus-bridge--hello)
+      (magnus-bridge--poll-codex-completions gen)
       (magnus-bridge--post-attest gen))))
 
 (defun magnus-bridge--post-attest (gen)
@@ -769,9 +991,11 @@ heartbeat and delivery drain loop."
           magnus-bridge--connected t
           magnus-bridge--contacts nil
           magnus-bridge--seen nil
+          magnus-bridge--codex-sent-count 0
           magnus-bridge--skip-warned nil
           magnus-bridge--typed-count 0
           magnus-bridge--backoff magnus-bridge--backoff-min)
+    (clrhash magnus-bridge--codex-states)
     (magnus-bridge--hello)
     (message "magnus-bridge: connecting to 127.0.0.1:%d…"
              magnus-bridge--port)))
@@ -784,11 +1008,12 @@ no goodbye verb; a dropped client is byte-for-byte an offline contact."
     (magnus-bridge--invalidate)
     (setq magnus-bridge--connected nil
           magnus-bridge--contacts nil)
+    (clrhash magnus-bridge--codex-states)
     (message "magnus-bridge: disconnected (agents expire with the lease)")))
 
 ;;;###autoload
 (define-minor-mode magnus-bridge-mode
-  "Globally host live Magnus Claude agents on the bridge daemon.
+  "Globally host live Magnus Claude and Codex agents on the bridge daemon.
 
 The bridge daemon must already be running.  Enable with
 `bridge install-daemon' or `bridge serve'; pairing, exposure, and
@@ -810,7 +1035,7 @@ lockdown remain responsibilities of the `bridge' command-line tool."
   (if (not magnus-bridge--connected)
       (message "magnus-bridge: disconnected")
     (message (concat "magnus-bridge: connected · lease %s · hosting %d "
-                     "agent%s · %d deliveries typed")
+                     "agent%s · %d deliveries typed · %d Codex replies sent")
              (if magnus-bridge--lease
                  (format "%ds old"
                          (round (- (float-time)
@@ -818,7 +1043,8 @@ lockdown remain responsibilities of the `bridge' command-line tool."
                "pending")
              (length magnus-bridge--contacts)
              (if (= 1 (length magnus-bridge--contacts)) "" "s")
-             magnus-bridge--typed-count)))
+             magnus-bridge--typed-count
+             magnus-bridge--codex-sent-count)))
 
 (provide 'magnus-bridge)
 

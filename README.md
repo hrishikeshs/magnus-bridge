@@ -18,7 +18,9 @@ phone ⇄ bridge daemon ⇄ magnus-bridge ⇄ Magnus vterms
 
 The daemon never reaches into Emacs. Emacs registers its live agents, attests
 their readiness, drains daemon-authored messages into their terminals, and
-acknowledges only deliveries it actually typed.
+acknowledges only deliveries it actually typed. For Magnus-owned Codex TUIs,
+the adapter also tails the provider's durable rollout and forwards only final
+`task_complete` replies back to the phone.
 
 ## Install both halves
 
@@ -91,12 +93,16 @@ audit log, paired-device tokens, and tailnet boundary.
 
 ## Provider boundary
 
-The current adapter hosts Claude Code agents over Bridge's terminal transport
-v1. Magnus-owned Codex sessions are intentionally skipped: their rollout and
-approval semantics are not Claude's, and a second semantic client would
-duplicate ownership of the native Codex TUI.
+The adapter hosts both Claude Code and Codex sessions that remain owned by
+Magnus. Inbound text uses Magnus's single terminal FIFO for both providers, so
+Bridge never becomes a second TUI owner. Claude's terminal behavior is
+unchanged. Codex outbound delivery reads only complete `task_complete` JSONL
+records, starts existing rollouts at EOF (no history replay), follows rollout
+continuations, retains partial lines, resets safely after truncation, serializes
+final replies in rollout order, and deduplicates turn IDs.
 
-Use `bridge codex` for Bridge-owned semantic Codex sessions.
+Use `bridge codex-tui` instead when Bridge—not Magnus—should own the interactive
+Codex process in tmux.
 
 ## Development
 

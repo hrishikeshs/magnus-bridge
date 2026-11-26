@@ -33,6 +33,10 @@
   "Buffers created for a test, killed on teardown.")
 (defvar mbct--daemon-file nil
   "Temp lockfile path for a test.")
+(defvar mbct--trace-files nil
+  "Instance-id to scratch Codex rollout mapping for a test.")
+(defvar mbct--files nil
+  "Scratch rollout files created for a test.")
 
 (defun mbct--stub-request (method path body callback)
   "Capture METHOD PATH BODY CALLBACK instead of performing a request."
@@ -46,6 +50,32 @@
 (defun mbct--stub-type (buffer string kind)
   "Record a type call of STRING as KIND into BUFFER."
   (push (list buffer string kind) mbct--typed))
+
+(defun mbct--stub-trace-file (contact)
+  "Return CONTACT's scratch rollout from `mbct--trace-files'."
+  (gethash (plist-get contact :instance-id) mbct--trace-files))
+
+(defun mbct--trace-file (&optional contents)
+  "Create and return a scratch rollout initialized with CONTENTS."
+  (let ((file (make-temp-file "mbct-rollout" nil ".jsonl" contents)))
+    (push file mbct--files)
+    file))
+
+(defun mbct--append (file text)
+  "Append TEXT literally to rollout FILE."
+  (write-region text nil file t 'silent))
+
+(defun mbct--completion-line (turn-id text &optional newline)
+  "Return one task-complete JSONL record for TURN-ID and TEXT.
+Append a newline unless NEWLINE is explicitly `no-newline'."
+  (concat
+   (json-serialize
+    (list :timestamp "2026-11-18T00:00:00Z"
+          :type "event_msg"
+          :payload (list :type "task_complete"
+                         :turn_id turn-id
+                         :last_agent_message text)))
+   (if (eq newline 'no-newline) "" "\n")))
 
 (defun mbct--find (path-substring)
   "Return the oldest pending request whose path contain PATH-SUBSTRING."
@@ -98,6 +128,7 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
         magnus-bridge--seen nil
         magnus-bridge--skip-warned nil
         magnus-bridge--typed-count 0
+        magnus-bridge--codex-sent-count 0
         magnus-bridge--backoff magnus-bridge--backoff-min
         ;; Bump the generation so any stray timer/callback from a prior test
         ;; self-discards even if it somehow fires.
@@ -105,9 +136,14 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
         mbct--requests nil
         mbct--typed nil
         mbct--roster nil
+        mbct--trace-files (make-hash-table :test #'equal)
         magnus-attention-queue nil)
+  (clrhash magnus-bridge--codex-states)
   (dolist (b mbct--buffers) (when (buffer-live-p b) (kill-buffer b)))
-  (setq mbct--buffers nil))
+  (setq mbct--buffers nil)
+  (dolist (file mbct--files)
+    (when (file-exists-p file) (delete-file file)))
+  (setq mbct--files nil))
 
 (defmacro mbct-deftest (name &rest body)
   "Define ert test NAME with stubs bound and a clean slate around BODY."
@@ -120,7 +156,9 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
      (let ((magnus-bridge-daemon-file mbct--daemon-file)
            (magnus-bridge--request-function #'mbct--stub-request)
            (magnus-bridge-roster-function #'mbct--stub-roster)
-           (magnus-bridge-type-function #'mbct--stub-type))
+           (magnus-bridge-type-function #'mbct--stub-type)
+           (magnus-bridge-codex-trace-file-function
+            #'mbct--stub-trace-file))
        (unwind-protect (progn ,@body)
          (when (and mbct--daemon-file (file-exists-p mbct--daemon-file))
            (delete-file mbct--daemon-file))
@@ -280,16 +318,145 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
                      (plist-get (aref (plist-get (nth 2 hello) :agents) 0)
                                 :session_id))))))
 
-(mbct-deftest magnus-bridge-test-codex-is-not-registered-as-claude-v1
-  ;; Magnus owns Codex's native TUI; terminal-v1 Bridge cannot safely tail its
-  ;; rollout or translate its approvals.  A Claude peer remains hostable.
+(mbct-deftest magnus-bridge-test-codex-and-claude-are-both-hosted
+  ;; Magnus remains the sole owner of both native TUIs.  Bridge's v1 terminal
+  ;; lane carries inbound text; the adapter separately tails final Codex turns.
   (setq mbct--roster (list (mbct--agent "c1" "wise-deer" 'codex)
+                           (mbct--agent "a1" "quick-wolf" 'claude)))
+  (magnus-bridge-mode 1)
+  (let* ((hello (mbct--find "hello"))
+         (agents (plist-get (nth 2 hello) :agents)))
+    (should (= 2 (length agents)))
+    (should (equal '("wise-deer" "quick-wolf")
+                   (mapcar (lambda (agent) (plist-get agent :name))
+                           (append agents nil))))))
+
+(mbct-deftest magnus-bridge-test-unknown-provider-is-skipped
+  (setq mbct--roster (list (mbct--agent "x1" "unknown" 'other)
                            (mbct--agent "a1" "quick-wolf" 'claude)))
   (magnus-bridge-mode 1)
   (let* ((hello (mbct--find "hello"))
          (agents (plist-get (nth 2 hello) :agents)))
     (should (= 1 (length agents)))
     (should (equal "quick-wolf" (plist-get (aref agents 0) :name)))))
+
+(mbct-deftest magnus-bridge-test-codex-existing-history-is-not-replayed
+  (let* ((file (mbct--trace-file (mbct--completion-line "old-turn" "old reply")))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-codex-forwards-only-final-completion-once
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append
+     file
+     (concat
+      (json-serialize
+       (list :type "event_msg"
+             :payload (list :type "agent_message" :message "commentary")))
+      "\n"
+      (mbct--completion-line "turn-1" "final reply")))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "contact-1" (plist-get (nth 2 send) :contact)))
+      (should (equal "final reply" (plist-get (nth 2 send) :text))))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (should (= 1 magnus-bridge--codex-sent-count))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-codex-partial-line-waits-for-newline
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1"))
+         (line (mbct--completion-line "turn-1" "split reply")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file (substring line 0 (- (length line) 7)))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))
+    (mbct--append file (substring line (- (length line) 7)))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (equal "split reply"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-new-continuation-starts-at-zero
+  (let* ((first (mbct--trace-file
+                 (mbct--completion-line "old-turn" "old reply")))
+         (second (mbct--trace-file
+                  (mbct--completion-line "new-turn" "continued reply")))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" first mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (puthash "c1" second mbct--trace-files)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (equal "continued reply"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-truncation-drops-old-partial-line
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    ;; Leave a long, unterminated fragment in the carry buffer, then replace
+    ;; the same path with a shorter valid rollout as a rotation would.
+    (mbct--append file (make-string 512 ?x))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (write-region (mbct--completion-line "turn-1" "after truncation")
+                  nil file nil 'silent)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (equal "after truncation"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-completions-send-in-rollout-order
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file
+                  (concat (mbct--completion-line "turn-1" "first")
+                          (mbct--completion-line "turn-2" "second")))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (= 1 (cl-count-if
+                  (lambda (request)
+                    (string-match-p "/local/send" (nth 1 request)))
+                  mbct--requests)))
+    (should (equal "first"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (equal "second"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-send-failure-retries-queued-turn
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file (mbct--completion-line "turn-1" "retry me"))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (mbct--respond "/local/send" 503 nil)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (mbct--find "/local/send"))))
 
 (mbct-deftest magnus-bridge-test-old-daemon-disables-mode
   ;; A 404 is a deterministic capability mismatch, not a transient outage.
