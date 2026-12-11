@@ -577,8 +577,8 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
   ;; submitted/queued both transfer custody; nil = undelivered marker.
   (let ((calls nil) (vterm-calls nil))
     (cl-letf (((symbol-function 'magnus-terminal-try-submit)
-               (lambda (instance text &rest _)
-                 (push (cons instance text) calls) 'submitted))
+               (lambda (instance text &rest keys)
+                 (push (list instance text keys) calls) 'submitted))
               ((symbol-function 'magnus-instances-active-list)
                (lambda () '(fake-inst)))
               ((symbol-function 'magnus-instance-buffer)
@@ -591,7 +591,8 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
                (lambda () (push 'escape vterm-calls))))
       (with-temp-buffer
         (should (eq t (magnus-bridge--default-type (current-buffer) "hello" 'text)))
-        (should (equal calls (list (cons 'fake-inst "hello"))))
+        (should (equal calls
+                       '((fake-inst "hello" (:allow-focused t)))))
         (should-not vterm-calls)
         ;; The boundary refusing (nil) becomes the dispatcher's no-ack marker.
         (cl-letf (((symbol-function 'magnus-terminal-try-submit)

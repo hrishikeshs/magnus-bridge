@@ -927,7 +927,9 @@ TEXT deliveries prefer Magnus's terminal FIFO boundary
 \(`magnus-terminal-try-submit') when this Magnus has one: ONE typist per
 terminal ends the two-writer race between bridge deliveries and Magnus's
 timer-driven terminal queue, and its bracketed-paste composer transaction
-supersedes this module's hand-rolled settle.  Custody per its contract:
+supersedes this module's hand-rolled settle.  Bridge messages are explicit
+user input, so the FIFO is asked to accept them even when the target vterm is
+focused; focus must not strand a phone delivery.  Custody per its contract:
 `submitted' — done; `queued' — Magnus owns completing the Return and the
 caller must NOT replay, so both count as delivered; nil — nothing was
 accepted, so return `magnus-bridge-undelivered' and the dispatcher leaves
@@ -943,7 +945,8 @@ return as a composer newline and the message sits typed-but-unsent."
                          (fboundp 'magnus-terminal-try-submit)
                          (magnus-bridge--buffer-instance buffer))))
       (if instance
-          (if (magnus-terminal-try-submit instance string)
+          (if (magnus-terminal-try-submit
+               instance string :allow-focused t)
               t
             'magnus-bridge-undelivered)
         (with-current-buffer buffer
