@@ -79,6 +79,16 @@ defaults to the current UTC time."
                          :last_agent_message text)))
    (if (eq newline 'no-newline) "" "\n")))
 
+(defun mbct--activity-line (kind turn-id &optional timestamp)
+  "Return one Codex lifecycle record for KIND and TURN-ID."
+  (concat
+   (json-serialize
+    (list :timestamp (or timestamp
+                         (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" nil t))
+          :type "event_msg"
+          :payload (list :type kind :turn_id turn-id)))
+   "\n"))
+
 (defun mbct--agy-response-line
     (step-index text &optional newline status timestamp)
   "Return one Antigravity PLANNER_RESPONSE JSONL record.
@@ -140,9 +150,12 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
   "Return the client and the test plumbing to a clean slate."
   (when magnus-bridge--attest-timer
     (cancel-timer magnus-bridge--attest-timer))
+  (when magnus-bridge--trace-timer
+    (cancel-timer magnus-bridge--trace-timer))
   (setq magnus-bridge--connected nil
         magnus-bridge-mode nil
         magnus-bridge--attest-timer nil
+        magnus-bridge--trace-timer nil
         magnus-bridge--lease nil
         magnus-bridge--contacts nil
         magnus-bridge--seen nil
@@ -419,6 +432,52 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (should (= 1 magnus-bridge--codex-sent-count))
     (magnus-bridge--poll-codex-completions magnus-bridge--generation)
     (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-codex-forwards-authoritative-activity
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file (mbct--activity-line "task_started" "turn-1"))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (let ((activity (mbct--find "/local/transport/activity")))
+      (should activity)
+      (should (eq t (plist-get (nth 2 activity) :active)))
+      (should (equal "turn-1" (plist-get (nth 2 activity) :turn_id)))
+      (should (= 1 (plist-get (nth 2 activity) :seq))))
+    (mbct--respond "/local/transport/activity" 200 '((ok . t)))
+
+    (mbct--append file (mbct--completion-line "turn-1" "final reply"))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (let ((activity (mbct--find "/local/transport/activity")))
+      (should activity)
+      (should (eq :false (plist-get (nth 2 activity) :active)))
+      (should (= 2 (plist-get (nth 2 activity) :seq))))
+    (should (equal "final reply"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-abort-stops-activity-and-retries
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file
+                  (concat (mbct--activity-line "task_started" "turn-1")
+                          (mbct--activity-line "turn_aborted" "turn-1")))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    ;; Only the latest desired state is posted; the phone never needs to flash a
+    ;; start for a turn that both began and ended between transcript polls.
+    (let ((activity (mbct--find "/local/transport/activity")))
+      (should activity)
+      (should (eq :false (plist-get (nth 2 activity) :active)))
+      (should (= 2 (plist-get (nth 2 activity) :seq))))
+    (mbct--respond "/local/transport/activity" 503 nil)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should (mbct--find "/local/transport/activity"))))
 
 (mbct-deftest magnus-bridge-test-codex-partial-line-waits-for-newline
   (let* ((file (mbct--trace-file ""))

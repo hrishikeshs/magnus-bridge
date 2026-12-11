@@ -108,6 +108,14 @@ poll, keeps the lease fresh, so a long wait is safe."
   :type 'integer
   :group 'magnus-bridge)
 
+(defcustom magnus-bridge-trace-poll-interval 1.0
+  "Seconds between provider transcript polls.
+Codex and Antigravity write authoritative lifecycle/completion records to
+their transcripts.  Polling those small appended regions independently of the
+larger screen-tail heartbeat keeps phone activity and replies responsive."
+  :type 'number
+  :group 'magnus-bridge)
+
 (defcustom magnus-bridge-submit-settle 0.1
   "Seconds between typed text and the return that submits it.
 Claude Code's paste detection folds a return that arrives glued to the
@@ -217,6 +225,9 @@ when it no longer matches — the guard against zombie or doubled loops.")
 
 (defvar magnus-bridge--attest-timer nil
   "Repeating attest heartbeat timer, or nil.")
+
+(defvar magnus-bridge--trace-timer nil
+  "Repeating provider transcript poll timer, or nil.")
 
 (defvar magnus-bridge--contacts nil
   "Hosted agents as plists with daemon identity and Magnus signature.
@@ -416,6 +427,9 @@ becomes a no-op; the attest timer is cancelled and the lease dropped."
   (when magnus-bridge--attest-timer
     (cancel-timer magnus-bridge--attest-timer)
     (setq magnus-bridge--attest-timer nil))
+  (when magnus-bridge--trace-timer
+    (cancel-timer magnus-bridge--trace-timer)
+    (setq magnus-bridge--trace-timer nil))
   (setq magnus-bridge--lease nil))
 
 (defun magnus-bridge--schedule-retry (gen)
@@ -529,6 +543,7 @@ never binds to the wrong instance."
                   magnus-bridge--lease-since (float-time)
                   magnus-bridge--backoff magnus-bridge--backoff-min)
             (magnus-bridge--sync-trace-states)
+	    (magnus-bridge--start-trace-poll gen)
             (magnus-bridge--start-attest gen)
             (magnus-bridge--drain gen)
             (message "magnus-bridge: connected, hosting %d agent%s (ttl %ds)"
@@ -567,7 +582,8 @@ never binds to the wrong instance."
     ('codex
      (list :states magnus-bridge--codex-states
            :trace-file-fn magnus-bridge-codex-trace-file-function
-           :completion-fn #'magnus-bridge--codex-completion))
+           :completion-fn #'magnus-bridge--codex-completion
+	   :activity-fn #'magnus-bridge--codex-activity))
     ('agy
      (list :states magnus-bridge--agy-states
            :trace-file-fn magnus-bridge-agy-trace-file-function
@@ -606,7 +622,11 @@ history from being replayed."
           :filter-carry nil
           :queue nil
           :pending nil
-          :seen nil)))
+          :seen nil
+	  :activity nil
+	  :activity-seq 0
+	  :activity-sent 0
+	  :activity-pending nil)))
 
 (defun magnus-bridge--sync-provider-states (provider)
   "Reconcile transcript cursor state for hosted contacts of PROVIDER.
@@ -624,7 +644,13 @@ their generation guards make their late callbacks harmless."
             (push id live-ids)
             (if (and state
                      (equal session-id (plist-get state :session-id)))
-                (puthash id (plist-put state :pending nil) table)
+		(progn
+		  (setq state (plist-put state :pending nil))
+		  (setq state (plist-put state :activity-pending nil))
+		  ;; A new daemon lease has no in-memory activity sequence. Reassert
+		  ;; the latest transcript-derived state on the next poll.
+		  (setq state (plist-put state :activity-sent 0))
+		  (puthash id state table))
               (puthash id (magnus-bridge--new-trace-state contact) table)))))
       (maphash (lambda (id _state)
                  (unless (member id live-ids) (push id remove-ids)))
@@ -663,6 +689,28 @@ their generation guards make their late callbacks harmless."
                    completed-at)
           (list :turn-id turn-id :text text :completed-at completed-at))))))
 
+(defun magnus-bridge--codex-activity (line)
+  "Parse JSONL LINE and return an authoritative Codex turn transition.
+The rollout's task_started/task_complete/turn_aborted records are provider
+truth; unlike screen animation or elapsed timers they survive long tool runs
+and distinguish an interrupted turn from an idle composer."
+  (let ((entry (ignore-errors
+		 (json-parse-string
+		  (decode-coding-string (string-remove-suffix "\r" line) 'utf-8)
+		  :object-type 'alist :array-type 'list))))
+    (when (equal (alist-get 'type entry) "event_msg")
+      (let* ((payload (alist-get 'payload entry))
+	     (kind (alist-get 'type payload))
+	     (turn-id (alist-get 'turn_id payload))
+	     (occurred-at
+	      (magnus-bridge--parse-timestamp (alist-get 'timestamp entry))))
+	(when (and (member kind '("task_started" "task_complete" "turn_aborted"))
+		   (stringp turn-id) (not (string-empty-p turn-id))
+		   occurred-at)
+	  (list :turn-id turn-id
+		:active (equal kind "task_started")
+		:occurred-at occurred-at))))))
+
 (defun magnus-bridge--agy-completion (line)
   "Parse JSONL LINE and return an Antigravity reply completion plist, or nil."
   (let ((entry (ignore-errors
@@ -692,7 +740,7 @@ their generation guards make their late callbacks harmless."
                :test #'equal)))
 
 (defun magnus-bridge--trace-enqueue-lines
-    (state lines completion-fn &optional apply-floor filter-first)
+    (state lines completion-fn activity-fn &optional apply-floor filter-first)
   "Add new completions parsed by COMPLETION-FN from LINES to STATE's queue.
 When APPLY-FLOOR is non-nil, ignore records older than STATE's timestamp
 floor.  When FILTER-FIRST is non-nil, apply that floor check to the first
@@ -701,6 +749,19 @@ line only (finishing a partial line carried from a reset scan)."
     (dolist (line lines state)
       (let ((check-floor (or apply-floor (and first filter-first))))
         (setq first nil)
+	(when-let* ((activity (and activity-fn
+				   (funcall activity-fn line))))
+	  (let ((occurred-at (plist-get activity :occurred-at))
+		(floor (plist-get state :floor)))
+	    (when (or (not check-floor)
+		      (null floor)
+		      (>= occurred-at floor))
+	      (let ((seq (1+ (or (plist-get state :activity-seq) 0))))
+		(setq activity (plist-put activity :seq seq))
+		(setq state (plist-put state :activity-seq seq))
+		(setq state (plist-put state :activity activity)))
+	      (setq state (plist-put state :floor
+				     (if floor (max floor occurred-at) occurred-at))))))
         (when-let* ((completion (funcall completion-fn line)))
           (let ((completed-at (plist-get completion :completed-at))
                 (floor (plist-get state :floor)))
@@ -718,7 +779,8 @@ line only (finishing a partial line carried from a reset scan)."
                                          (max floor completed-at)
                                        completed-at))))))))))
 
-(defun magnus-bridge--trace-consume (state chunk completion-fn &optional apply-floor)
+(defun magnus-bridge--trace-consume
+    (state chunk completion-fn activity-fn &optional apply-floor)
   "Consume appended unibyte CHUNK into STATE using COMPLETION-FN.
 Retains any trailing partial JSONL line.  APPLY-FLOOR enables timestamp
 floor filtering for records read from a reset stream."
@@ -739,7 +801,52 @@ floor filtering for records read from a reset stream."
                                (and apply-floor
                                     (not (string-empty-p tail)))))
         (magnus-bridge--trace-enqueue-lines
-         state lines completion-fn apply-floor filter-first)))))
+         state lines completion-fn activity-fn apply-floor filter-first)))))
+
+(defun magnus-bridge--activity-send-result
+    (gen provider contact-id seq code)
+  "Reconcile one activity post for GEN, PROVIDER, CONTACT-ID, SEQ and CODE."
+  (when (= gen magnus-bridge--generation)
+    (when-let* ((spec (magnus-bridge--trace-provider-spec provider))
+		(table (plist-get spec :states))
+		(state (gethash contact-id table)))
+      (when (equal seq (plist-get state :activity-pending))
+	(setq state (plist-put state :activity-pending nil)))
+      (when (eql code 200)
+	(setq state
+	      (plist-put state :activity-sent
+			 (max seq (or (plist-get state :activity-sent) 0)))))
+      (puthash contact-id state table)
+      ;; If a newer transition arrived while this request was in flight, send
+      ;; it immediately. Failures wait for the next poll instead of hot-looping.
+      (when (eql code 200)
+	(when-let* ((contact (magnus-bridge--contact-agent contact-id)))
+	  (magnus-bridge--flush-trace-activity contact gen))))))
+
+(defun magnus-bridge--flush-trace-activity (contact gen)
+  "Post CONTACT's newest unsent provider activity under generation GEN."
+  (when-let* ((provider (plist-get contact :provider))
+	      (spec (magnus-bridge--trace-provider-spec provider))
+	      (activity-fn (plist-get spec :activity-fn))
+	      (table (plist-get spec :states))
+	      (id (plist-get contact :id))
+	      (state (gethash id table))
+	      (activity (plist-get state :activity))
+	      (seq (plist-get activity :seq)))
+    (unless (or (plist-get state :activity-pending)
+		(<= seq (or (plist-get state :activity-sent) 0)))
+      (setq state (plist-put state :activity-pending seq))
+      (puthash id state table)
+      (magnus-bridge--request
+       "POST" "/local/transport/activity"
+       (list :lease magnus-bridge--lease
+	     :id id
+	     :active (if (plist-get activity :active) t :false)
+	     :turn_id (plist-get activity :turn-id)
+	     :seq seq)
+       (lambda (code _body)
+	 (magnus-bridge--activity-send-result
+	  gen provider id seq code))))))
 
 (defun magnus-bridge--trace-mark-sent (state turn-id)
   "Move TURN-ID from STATE's pending queue into its bounded seen ring."
@@ -840,9 +947,11 @@ floor filtering for records read from a reset stream."
             ;; zero) enforce the timestamp floor so normal live appends whose
             ;; step started before connect are never dropped.
             (setq state (plist-put state :offset (+ offset (length chunk))))
-            (setq state (magnus-bridge--trace-consume
-                         state chunk completion-fn reset-stream))
+	    (setq state (magnus-bridge--trace-consume
+			 state chunk completion-fn
+			 (plist-get spec :activity-fn) reset-stream))
             (puthash id state table))))
+      (magnus-bridge--flush-trace-activity contact gen)
       (magnus-bridge--flush-trace-queue contact gen))))
 
 (defun magnus-bridge--poll-provider-completions (provider gen)
@@ -865,6 +974,17 @@ floor filtering for records read from a reset stream."
   "Poll all client-tailed provider transcripts under generation GEN."
   (magnus-bridge--poll-codex-completions gen)
   (magnus-bridge--poll-agy-completions gen))
+
+(defun magnus-bridge--start-trace-poll (gen)
+  "Start responsive provider transcript polling for GEN."
+  (when (cl-some (lambda (contact)
+		   (magnus-bridge--trace-provider-spec
+		    (plist-get contact :provider)))
+		 magnus-bridge--contacts)
+    (setq magnus-bridge--trace-timer
+	  (run-with-timer
+	   0 magnus-bridge-trace-poll-interval
+	   (lambda () (magnus-bridge--poll-trace-completions gen))))))
 
 ;;; Attest ------------------------------------------------------------------
 
