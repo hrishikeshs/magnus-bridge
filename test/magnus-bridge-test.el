@@ -925,6 +925,48 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
                  (list :buffer (current-buffer) :instance-id "i1")
                  "hello" nil))))))
 
+(mbct-deftest magnus-bridge-test-agy-activity-lifecycle
+  ;; Antigravity USER_INPUT / tool-calling steps emit active=t; a completed
+  ;; PLANNER_RESPONSE with visible content and no tool_calls emits active=false.
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "Neon" 'agy "conv-act-1"))
+         (now (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t)))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "Neon")))
+    ;; Turn starts on USER_INPUT.
+    (mbct--append
+     file
+     (concat (json-serialize
+              (list :step_index 0 :type "USER_INPUT" :status "DONE"
+                    :created_at now :content "check tests"))
+             "\n"))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((act (mbct--find "/local/transport/activity")))
+      (should act)
+      (should (eq t (plist-get (nth 2 act) :active))))
+    (mbct--respond "/local/transport/activity" 200 '((ok . t)))
+    ;; Tool-calling PLANNER_RESPONSE keeps active=t even with progress text.
+    (mbct--append
+     file
+     (concat (json-serialize
+              (list :step_index 1 :type "PLANNER_RESPONSE" :status "DONE"
+                    :created_at now :content "Running tests..."
+                    :tool_calls [(:name "run_command")]))
+             "\n"))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((act (mbct--find "/local/transport/activity")))
+      (should act)
+      (should (eq t (plist-get (nth 2 act) :active))))
+    (mbct--respond "/local/transport/activity" 200 '((ok . t)))
+    ;; Final PLANNER_RESPONSE without tool_calls clears activity to :false.
+    (mbct--append file (mbct--agy-response-line 2 "All green!"))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((act (mbct--find "/local/transport/activity")))
+      (should act)
+      (should (eq :false (plist-get (nth 2 act) :active))))))
+
 (provide 'magnus-bridge-test)
 
 ;;; magnus-bridge-test.el ends here

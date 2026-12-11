@@ -587,7 +587,8 @@ never binds to the wrong instance."
     ('agy
      (list :states magnus-bridge--agy-states
            :trace-file-fn magnus-bridge-agy-trace-file-function
-           :completion-fn #'magnus-bridge--agy-completion))))
+           :completion-fn #'magnus-bridge--agy-completion
+           :activity-fn #'magnus-bridge--agy-activity))))
 
 (defun magnus-bridge--trace-file (contact)
   "Resolve CONTACT's transcript file through its provider trace seam."
@@ -730,6 +731,38 @@ and distinguish an interrupted turn from an idle composer."
           (list :turn-id (format "agy-step:%d" step-index)
                 :text text
                 :completed-at completed-at))))))
+
+(defun magnus-bridge--agy-activity (line)
+  "Parse JSONL LINE and return an Antigravity turn-activity transition, or nil.
+USER_INPUT, GENERIC tool output, and tool-calling or RUNNING PLANNER_RESPONSE
+steps indicate an active turn; a completed PLANNER_RESPONSE without tool calls
+and with visible text ends the turn."
+  (let ((entry (ignore-errors
+                 (json-parse-string
+                  (decode-coding-string (string-remove-suffix "\r" line) 'utf-8)
+                  :object-type 'alist :array-type 'list))))
+    (when-let* ((type (alist-get 'type entry))
+                (step-index (alist-get 'step_index entry))
+                (occurred-at
+                 (magnus-bridge--parse-timestamp
+                  (alist-get 'created_at entry))))
+      (when (integerp step-index)
+        (let ((turn-id (format "agy-step:%d" step-index)))
+          (pcase type
+            ((or "USER_INPUT" "GENERIC")
+             (list :turn-id turn-id :active t :occurred-at occurred-at))
+            ("PLANNER_RESPONSE"
+             (let* ((status (alist-get 'status entry))
+                    (tool-calls (alist-get 'tool_calls entry))
+                    (text (alist-get 'content entry))
+                    (done-p (or (null status) (equal status "DONE")))
+                    (final-p (and done-p
+                                  (null tool-calls)
+                                  (stringp text)
+                                  (not (string-empty-p (string-trim text))))))
+               (list :turn-id turn-id
+                     :active (not final-p)
+                     :occurred-at occurred-at)))))))))
 
 (defun magnus-bridge--trace-known-turn-p (state turn-id)
   "Return non-nil when STATE already owns TURN-ID in any delivery phase."
