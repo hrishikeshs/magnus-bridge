@@ -546,12 +546,19 @@ never binds to the wrong instance."
 (defun magnus-bridge--new-codex-state (contact)
   "Build a no-replay rollout cursor for Codex CONTACT.
 An already-existing file starts at EOF.  When no file exists yet, the first
-file that appears is a new session rollout and is consumed from byte zero."
+file that appears may be either a genuinely new rollout or restored history;
+the timestamp floor keeps restored completions from being replayed."
   (let* ((file (magnus-bridge--codex-trace-file contact))
          (size (and file (magnus-bridge--codex-file-size file))))
     (list :session-id (plist-get contact :session-id)
           :file (and size file)
           :offset size
+          ;; Codex timestamps every rollout record.  Keep a monotonic floor
+          ;; so a late-appearing, replaced, or truncated JSONL can be scanned
+          ;; without turning all of its historical task_complete records into
+          ;; fresh phone replies.  A small grace covers timestamp rounding at
+          ;; connect while the turn that caused the new rollout is completing.
+          :floor (- (float-time) 2.0)
           :carry ""
           :queue nil
           :pending nil
@@ -598,11 +605,17 @@ their generation guards make their late callbacks harmless."
     (when (equal (alist-get 'type entry) "event_msg")
       (let* ((payload (alist-get 'payload entry))
              (turn-id (alist-get 'turn_id payload))
-             (text (alist-get 'last_agent_message payload)))
+             (text (alist-get 'last_agent_message payload))
+             (timestamp (alist-get 'timestamp entry))
+             (completed-at
+              (and (stringp timestamp)
+                   (ignore-errors (float-time (date-to-time timestamp))))))
         (when (and (equal (alist-get 'type payload) "task_complete")
                    (stringp turn-id) (not (string-empty-p turn-id))
-                   (stringp text) (not (string-empty-p (string-trim text))))
-          (list :turn-id turn-id :text text))))))
+                   (stringp text) (not (string-empty-p (string-trim text)))
+                   completed-at)
+          (list :turn-id turn-id :text text
+                :completed-at completed-at))))))
 
 (defun magnus-bridge--codex-known-turn-p (state turn-id)
   "Return non-nil when STATE already owns TURN-ID in any delivery phase."
@@ -616,12 +629,24 @@ their generation guards make their late callbacks harmless."
   "Add new task-complete records from JSONL LINES to STATE's queue."
   (dolist (line lines state)
     (when-let ((completion (magnus-bridge--codex-completion line)))
-      (unless (magnus-bridge--codex-known-turn-p
-               state (plist-get completion :turn-id))
-        (setq state
-              (plist-put state :queue
-                         (append (plist-get state :queue)
-                                 (list completion))))))))
+      (let ((completed-at (plist-get completion :completed-at))
+            (floor (plist-get state :floor)))
+        ;; The floor is the durable-in-memory stream watermark, independent
+        ;; of byte offsets.  It is what makes whole-file replacement safe:
+        ;; old turns are ignored while a genuinely new completion in the
+        ;; replacement still passes.  Equal timestamps remain eligible;
+        ;; turn-id dedup handles that rare boundary without dropping siblings.
+        (when (or (null floor) (>= completed-at floor))
+          (unless (magnus-bridge--codex-known-turn-p
+                   state (plist-get completion :turn-id))
+            (setq state
+                  (plist-put state :queue
+                             (append (plist-get state :queue)
+                                     (list completion)))))
+          (setq state (plist-put state :floor
+                                 (if floor
+                                     (max floor completed-at)
+                                   completed-at))))))))
 
 (defun magnus-bridge--codex-consume (state chunk)
   "Consume appended unibyte CHUNK into STATE, retaining a partial JSONL line."

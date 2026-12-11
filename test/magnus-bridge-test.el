@@ -65,12 +65,14 @@
   "Append TEXT literally to rollout FILE."
   (write-region text nil file t 'silent))
 
-(defun mbct--completion-line (turn-id text &optional newline)
+(defun mbct--completion-line (turn-id text &optional newline timestamp)
   "Return one task-complete JSONL record for TURN-ID and TEXT.
-Append a newline unless NEWLINE is explicitly `no-newline'."
+Append a newline unless NEWLINE is explicitly `no-newline'.  TIMESTAMP
+defaults to the current UTC time."
   (concat
    (json-serialize
-    (list :timestamp "2026-11-18T00:00:00Z"
+    (list :timestamp (or timestamp
+                         (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" nil t))
           :type "event_msg"
           :payload (list :type "task_complete"
                          :turn_id turn-id
@@ -350,6 +352,21 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (magnus-bridge--poll-codex-completions magnus-bridge--generation)
     (should-not (mbct--find "/local/send"))))
 
+(mbct-deftest magnus-bridge-test-codex-late-restored-history-is-not-replayed
+  ;; Migration can expose a restored JSONL only after the adapter connected.
+  ;; Its task_complete records are history even though the byte cursor has
+  ;; never seen the file.
+  (let* ((file (mbct--trace-file
+                (mbct--completion-line
+                 "old-turn" "old reply" nil "2026-01-01T00:00:00Z")))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (puthash "c1" file mbct--trace-files)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
 (mbct-deftest magnus-bridge-test-codex-forwards-only-final-completion-once
   (let* ((file (mbct--trace-file ""))
          (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
@@ -422,6 +439,32 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (magnus-bridge--poll-codex-completions magnus-bridge--generation)
     (should (equal "after truncation"
                    (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-codex-replacement-skips-history-sends-new
+  ;; Replacing the authoritative rollout was the live Mini-migration failure:
+  ;; the old implementation rewound to byte zero and forwarded hundreds of
+  ;; historical task_complete records at one reply per heartbeat.
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file (make-string 512 ?x))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (write-region
+     (concat
+      (mbct--completion-line
+       "old-turn" "old reply" nil "2026-01-01T00:00:00Z")
+      (mbct--completion-line "new-turn" "fresh reply"))
+     nil file nil 'silent)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "fresh reply" (plist-get (nth 2 send) :text))))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
 
 (mbct-deftest magnus-bridge-test-codex-completions-send-in-rollout-order
   (let* ((file (mbct--trace-file ""))
