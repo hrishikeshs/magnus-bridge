@@ -247,7 +247,12 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
   (should (equal '("k3")
                  (magnus-bridge--process-deliveries
                   (list (mbct--deliv "k3" "c1" nil "esc")))))
-  (should (eq 'escape (nth 2 (car mbct--typed)))))
+  (should (eq 'escape (nth 2 (car mbct--typed))))
+  (should (equal '("k4")
+                 (magnus-bridge--process-deliveries
+                  (list (mbct--deliv "k4" "c1" nil "4")))))
+  (should (string= "4" (nth 1 (car mbct--typed))))
+  (should (eq 'key (nth 2 (car mbct--typed)))))
 
 (mbct-deftest magnus-bridge-test-text-self-guard
   ;; Attention-flagged NOW -> no type, no ack; unflagged -> typed + acked.
@@ -366,6 +371,9 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (should (= 3 (length agents)))
     (should (equal '("bold-lynx" "wise-deer" "quick-wolf")
                    (mapcar (lambda (agent) (plist-get agent :name))
+                           (append agents nil))))
+    (should (equal '("agy" "codex" "claude")
+                   (mapcar (lambda (agent) (plist-get agent :provider))
                            (append agents nil))))))
 
 (mbct-deftest magnus-bridge-test-unknown-provider-is-skipped

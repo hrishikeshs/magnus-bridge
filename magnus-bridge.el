@@ -162,10 +162,10 @@ provider.  Tests rebind it to deterministic scratch transcripts.")
 (defconst magnus-bridge--supported-providers '(claude codex agy)
   "Magnus provider symbols supported by this Bridge adapter.")
 
-(defconst magnus-bridge--approve-keys '("1" "2" "3" "y" "n" "esc")
+(defconst magnus-bridge--approve-keys '("1" "2" "3" "4" "y" "n" "esc")
   "The only keystrokes a key delivery may carry.
-Mirrors the daemon's approve whitelist; enforced client-side as defense
-in depth.")
+Mirrors the daemon's approve whitelist (including Antigravity's option 4);
+enforced client-side as defense in depth.")
 
 (defconst magnus-bridge--max-agents 8
   "Most agents one hello may register (the daemon's own cap).")
@@ -489,7 +489,10 @@ roster simply retries on the backoff clock so agents can appear later."
                      (mapcar (lambda (a)
                                (list :name (plist-get a :name)
                                      :directory (plist-get a :directory)
-                                     :session_id (plist-get a :session-id)))
+                                     :session_id (plist-get a :session-id)
+                                     :provider (symbol-name
+                                                (or (plist-get a :provider)
+                                                    'claude))))
                              ok))))
         (magnus-bridge--request
          "POST" "/local/transport/hello"
