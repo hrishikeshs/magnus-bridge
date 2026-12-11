@@ -79,6 +79,24 @@ defaults to the current UTC time."
                          :last_agent_message text)))
    (if (eq newline 'no-newline) "" "\n")))
 
+(defun mbct--agy-response-line
+    (step-index text &optional newline status timestamp)
+  "Return one Antigravity PLANNER_RESPONSE JSONL record.
+STEP-INDEX is the integer step number and TEXT is the visible reply content.
+Append a newline unless NEWLINE is `no-newline'.  STATUS defaults to \"DONE\"
+and TIMESTAMP defaults to the current UTC time."
+  (concat
+   (json-serialize
+    (append (list :step_index step-index
+                  :source "MODEL"
+                  :type "PLANNER_RESPONSE"
+                  :status (or status "DONE")
+                  :created_at
+                  (or timestamp
+                      (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t)))
+            (when text (list :content text))))
+   (if (eq newline 'no-newline) "" "\n")))
+
 (defun mbct--find (path-substring)
   "Return the oldest pending request whose path contain PATH-SUBSTRING."
   (cl-find path-substring mbct--requests
@@ -131,6 +149,7 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
         magnus-bridge--skip-warned nil
         magnus-bridge--typed-count 0
         magnus-bridge--codex-sent-count 0
+        magnus-bridge--agy-sent-count 0
         magnus-bridge--backoff magnus-bridge--backoff-min
         ;; Bump the generation so any stray timer/callback from a prior test
         ;; self-discards even if it somehow fires.
@@ -141,6 +160,7 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
         mbct--trace-files (make-hash-table :test #'equal)
         magnus-attention-queue nil)
   (clrhash magnus-bridge--codex-states)
+  (clrhash magnus-bridge--agy-states)
   (dolist (b mbct--buffers) (when (buffer-live-p b) (kill-buffer b)))
   (setq mbct--buffers nil)
   (dolist (file mbct--files)
@@ -160,6 +180,8 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
            (magnus-bridge-roster-function #'mbct--stub-roster)
            (magnus-bridge-type-function #'mbct--stub-type)
            (magnus-bridge-codex-trace-file-function
+            #'mbct--stub-trace-file)
+           (magnus-bridge-agy-trace-file-function
             #'mbct--stub-trace-file))
        (unwind-protect (progn ,@body)
          (when (and mbct--daemon-file (file-exists-p mbct--daemon-file))
@@ -333,6 +355,19 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
                    (mapcar (lambda (agent) (plist-get agent :name))
                            (append agents nil))))))
 
+(mbct-deftest magnus-bridge-test-agy-codex-and-claude-are-all-hosted
+  ;; Antigravity sessions join Claude and Codex on the same remote transport.
+  (setq mbct--roster (list (mbct--agent "g1" "bold-lynx" 'agy)
+                           (mbct--agent "c1" "wise-deer" 'codex)
+                           (mbct--agent "a1" "quick-wolf" 'claude)))
+  (magnus-bridge-mode 1)
+  (let* ((hello (mbct--find "hello"))
+         (agents (plist-get (nth 2 hello) :agents)))
+    (should (= 3 (length agents)))
+    (should (equal '("bold-lynx" "wise-deer" "quick-wolf")
+                   (mapcar (lambda (agent) (plist-get agent :name))
+                           (append agents nil))))))
+
 (mbct-deftest magnus-bridge-test-unknown-provider-is-skipped
   (setq mbct--roster (list (mbct--agent "x1" "unknown" 'other)
                            (mbct--agent "a1" "quick-wolf" 'claude)))
@@ -349,21 +384,6 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (setq mbct--roster (list agent))
     (magnus-bridge-mode 1)
     (mbct--hello-ok '(("contact-1" . "wise-deer")))
-    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
-    (should-not (mbct--find "/local/send"))))
-
-(mbct-deftest magnus-bridge-test-codex-late-restored-history-is-not-replayed
-  ;; Migration can expose a restored JSONL only after the adapter connected.
-  ;; Its task_complete records are history even though the byte cursor has
-  ;; never seen the file.
-  (let* ((file (mbct--trace-file
-                (mbct--completion-line
-                 "old-turn" "old reply" nil "2026-01-01T00:00:00Z")))
-         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
-    (setq mbct--roster (list agent))
-    (magnus-bridge-mode 1)
-    (mbct--hello-ok '(("contact-1" . "wise-deer")))
-    (puthash "c1" file mbct--trace-files)
     (magnus-bridge--poll-codex-completions magnus-bridge--generation)
     (should-not (mbct--find "/local/send"))))
 
@@ -440,32 +460,6 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (should (equal "after truncation"
                    (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
 
-(mbct-deftest magnus-bridge-test-codex-replacement-skips-history-sends-new
-  ;; Replacing the authoritative rollout was the live Mini-migration failure:
-  ;; the old implementation rewound to byte zero and forwarded hundreds of
-  ;; historical task_complete records at one reply per heartbeat.
-  (let* ((file (mbct--trace-file ""))
-         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
-    (puthash "c1" file mbct--trace-files)
-    (setq mbct--roster (list agent))
-    (magnus-bridge-mode 1)
-    (mbct--hello-ok '(("contact-1" . "wise-deer")))
-    (mbct--append file (make-string 512 ?x))
-    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
-    (write-region
-     (concat
-      (mbct--completion-line
-       "old-turn" "old reply" nil "2026-01-01T00:00:00Z")
-      (mbct--completion-line "new-turn" "fresh reply"))
-     nil file nil 'silent)
-    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
-    (let ((send (mbct--find "/local/send")))
-      (should send)
-      (should (equal "fresh reply" (plist-get (nth 2 send) :text))))
-    (mbct--respond "/local/send" 200 '((ok . t)))
-    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
-    (should-not (mbct--find "/local/send"))))
-
 (mbct-deftest magnus-bridge-test-codex-completions-send-in-rollout-order
   (let* ((file (mbct--trace-file ""))
          (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
@@ -500,6 +494,207 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (mbct--respond "/local/send" 503 nil)
     (magnus-bridge--poll-codex-completions magnus-bridge--generation)
     (should (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-codex-late-restored-history-is-not-replayed
+  (let* ((file (mbct--trace-file
+                (mbct--completion-line
+                 "old-turn" "old reply" nil "2026-01-01T00:00:00Z")))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (puthash "c1" file mbct--trace-files)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-codex-replacement-skips-history-sends-new
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "c1" "wise-deer" 'codex "thread-1")))
+    (puthash "c1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-1" . "wise-deer")))
+    (mbct--append file (make-string 512 ?x))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (write-region
+     (concat
+      (mbct--completion-line
+       "old-turn" "old reply" nil "2026-01-01T00:00:00Z")
+      (mbct--completion-line "new-turn" "fresh reply"))
+     nil file nil 'silent)
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "fresh reply" (plist-get (nth 2 send) :text))))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (magnus-bridge--poll-codex-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-agy-existing-history-is-not-replayed
+  (let* ((file (mbct--trace-file
+                (mbct--agy-response-line 1 "old agy reply")))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-agy-late-restored-history-is-not-replayed
+  (let* ((file (mbct--trace-file
+                (mbct--agy-response-line
+                 1 "old agy reply" nil "DONE" "2026-01-01T00:00:00Z")))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (puthash "g1" file mbct--trace-files)
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-agy-forwards-done-planner-response-once
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append
+     file
+     (concat
+      (json-serialize
+       (list :step_index 0 :type "USER_INPUT" :status "DONE"
+             :created_at (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t)
+             :content "hello"))
+      "\n"
+      (json-serialize
+       (list :step_index 1 :type "PLANNER_RESPONSE" :status "DONE"
+             :created_at (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t)
+             :thinking "internal thought only"))
+      "\n"
+      (json-serialize
+       (list :step_index 2 :type "GENERIC" :status "DONE"
+             :created_at (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t)
+             :content "tool result output"))
+      "\n"
+      (mbct--agy-response-line 3 "still streaming" nil "RUNNING")
+      (mbct--agy-response-line 4 "final agy reply")
+      (mbct--agy-response-line 4 "final agy reply")))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "contact-g1" (plist-get (nth 2 send) :contact)))
+      (should (equal "final agy reply" (plist-get (nth 2 send) :text))))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (should (= 1 magnus-bridge--agy-sent-count))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-agy-in-flight-turn-before-connect-sends
+  ;; Antigravity records `created_at' when a step starts; a long response
+  ;; appended to the already-tracked file after connect must not be dropped.
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1"))
+         (earlier (format-time-string
+                   "%Y-%m-%dT%H:%M:%SZ"
+                   (seconds-to-time (- (float-time) 30.0)) t)))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file (mbct--agy-response-line 7 "long reply" nil "DONE" earlier))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "long reply" (plist-get (nth 2 send) :text))))))
+
+(mbct-deftest magnus-bridge-test-agy-partial-line-waits-for-newline
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1"))
+         (line (mbct--agy-response-line 2 "split agy reply")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file (substring line 0 (- (length line) 8)))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))
+    (mbct--append file (substring line (- (length line) 8)))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should (equal "split agy reply"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-agy-replacement-skips-history-sends-new
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file (make-string 512 ?x))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (write-region
+     (concat
+      (mbct--agy-response-line
+       1 "old agy reply" nil "DONE" "2026-01-01T00:00:00Z")
+      (mbct--agy-response-line 2 "fresh agy reply"))
+     nil file nil 'silent)
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "fresh agy reply" (plist-get (nth 2 send) :text))))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should-not (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-agy-completions-send-in-transcript-order
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file
+                  (concat (mbct--agy-response-line 1 "first agy")
+                          (mbct--agy-response-line 2 "second agy")))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should (= 1 (cl-count-if
+                  (lambda (request)
+                    (string-match-p "/local/send" (nth 1 request)))
+                  mbct--requests)))
+    (should (equal "first agy"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))
+    (mbct--respond "/local/send" 200 '((ok . t)))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should (equal "second agy"
+                   (plist-get (nth 2 (mbct--find "/local/send")) :text)))))
+
+(mbct-deftest magnus-bridge-test-agy-send-failure-retries-queued-turn
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file (mbct--agy-response-line 5 "retry agy"))
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (mbct--respond "/local/send" 503 nil)
+    (magnus-bridge--poll-agy-completions magnus-bridge--generation)
+    (should (mbct--find "/local/send"))))
+
+(mbct-deftest magnus-bridge-test-attest-tick-polls-agy-completions
+  (let* ((file (mbct--trace-file ""))
+         (agent (mbct--agent "g1" "bold-lynx" 'agy "conv-1")))
+    (puthash "g1" file mbct--trace-files)
+    (setq mbct--roster (list agent))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok '(("contact-g1" . "bold-lynx")))
+    (mbct--append file (mbct--agy-response-line 9 "via attest"))
+    (magnus-bridge--attest-tick magnus-bridge--generation)
+    (let ((send (mbct--find "/local/send")))
+      (should send)
+      (should (equal "via attest" (plist-get (nth 2 send) :text))))))
 
 (mbct-deftest magnus-bridge-test-old-daemon-disables-mode
   ;; A 404 is a deterministic capability mismatch, not a transient outage.

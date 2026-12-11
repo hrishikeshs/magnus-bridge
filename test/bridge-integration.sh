@@ -5,13 +5,13 @@
 # It builds a SCRATCH daemon from the sibling bridge repo into a temp dir,
 # boots it under a throwaway HOME on a random port (never touching ~/.bridge,
 # ~/bin, launchd, or any running daemon), starts an emacs --batch client that
-# hosts fake Claude and Codex agents over the four /local/transport endpoints,
-# and asserts from the shell side:
-#   (i)   both agents show up live on the remote transport, flavor "emacs";
+# hosts fake Claude, Codex, and Antigravity agents over the four /local/transport
+# endpoints, and asserts from the shell side:
+#   (i)   all agents show up live on the remote transport, flavor "emacs";
 #   (ii)  a phone send lands in the agent's buffer exactly once (delivered +
 #         acked — no redelivery), typed by the client's real drain/ack loop;
 #   (iii) an attested dialog-frame tail flips the contact's prompt_open;
-#   (iv)  a duplicated Codex task_complete record reaches phone history once.
+#   (iv)  duplicated Codex and Antigravity completions reach phone history once.
 #
 # Requires go, tmux, emacs, curl, python3 and a sibling bridge checkout.
 # Bounded well under 90s; a trap kills everything.
@@ -37,10 +37,12 @@ CLIENT_EL="$TMP/client.el"
 EMACS_LOG="$TMP/emacs.log"
 TYPED="$TMP/typed.log"          # the type-stub appends each typed delivery here
 TRACE="$TMP/codex-rollout.jsonl"
+AGY_TRACE="$TMP/agy-transcript.jsonl"
 INJECT="$TMP/inject-dialog"     # touch -> client injects a dialog frame
 STOP="$TMP/stop"                # touch -> client exits its host loop
 mkdir -p "$HOME_DIR/.bridge"
 : > "$TRACE"
+: > "$AGY_TRACE"
 # The scratch daemon config the mission mandates: no identity gate (so curl can
 # pair), a 3s lease TTL and a 2s ack timeout to keep lease/redelivery timings
 # smoke-fast.
@@ -97,20 +99,25 @@ LOCAL_AUTH=(-H "Authorization: Bearer $LOCAL_TOKEN")
 SESSION="$(uuidgen 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')"
 cat > "$CLIENT_EL" <<'ELISP'
 ;; -*- lexical-binding: t; -*-
-;; A minimal live host: fake Claude and Codex agents in scratch buffers with
-;; real (sleep) processes so readiness passes, a type-stub that records
-;; deliveries, and a bounded pump loop that injects a dialog frame on request.
+;; A minimal live host: fake Claude, Codex, and Antigravity agents in scratch
+;; buffers with real (sleep) processes so readiness passes, a type-stub that
+;; records deliveries, and a bounded pump loop that injects a dialog frame on
+;; request.
 (require 'magnus-bridge)
 (let* ((buf (get-buffer-create "wolf-sim"))
        (codex-buf (get-buffer-create "deer-sim"))
+       (agy-buf (get-buffer-create "lynx-sim"))
        (typed (getenv "RT_TYPED"))
        (trace (getenv "RT_TRACE"))
+       (agy-trace (getenv "RT_AGY_TRACE"))
        (inject (getenv "RT_INJECT"))
        (stop (getenv "RT_STOP"))
        (proc (start-process "wolf-proc" buf "sleep" "120"))
-       (codex-proc (start-process "deer-proc" codex-buf "sleep" "120")))
+       (codex-proc (start-process "deer-proc" codex-buf "sleep" "120"))
+       (agy-proc (start-process "lynx-proc" agy-buf "sleep" "120")))
   (set-process-query-on-exit-flag proc nil)
   (set-process-query-on-exit-flag codex-proc nil)
+  (set-process-query-on-exit-flag agy-proc nil)
   (setq magnus-bridge-daemon-file (getenv "RT_DAEMON")
         magnus-bridge-roster-function
         (lambda ()
@@ -126,10 +133,19 @@ cat > "$CLIENT_EL" <<'ELISP'
                  :directory (getenv "RT_DIR")
                  :session-id "codex-thread-1"
                  :provider 'codex
-                 :buffer codex-buf)))
+                 :buffer codex-buf)
+           (list :instance-id "lynx-1"
+                 :name "lynx-sim"
+                 :directory (getenv "RT_DIR")
+                 :session-id "agy-conv-1"
+                 :provider 'agy
+                 :buffer agy-buf)))
         magnus-bridge-codex-trace-file-function
         (lambda (contact)
           (and (equal (plist-get contact :instance-id) "deer-1") trace))
+        magnus-bridge-agy-trace-file-function
+        (lambda (contact)
+          (and (equal (plist-get contact :instance-id) "lynx-1") agy-trace))
         magnus-bridge-type-function
         (lambda (buffer string kind)
           (when (buffer-live-p buffer)
@@ -152,7 +168,8 @@ cat > "$CLIENT_EL" <<'ELISP'
 ELISP
 
 RT_DIR="$TMP" RT_SESSION="$SESSION" RT_DAEMON="$HOME_DIR/.bridge/daemon.json" \
-RT_TYPED="$TYPED" RT_TRACE="$TRACE" RT_INJECT="$INJECT" RT_STOP="$STOP" \
+RT_TYPED="$TYPED" RT_TRACE="$TRACE" RT_AGY_TRACE="$AGY_TRACE" \
+RT_INJECT="$INJECT" RT_STOP="$STOP" \
   emacs --batch -Q -L "$ROOT" -l "$ROOT/magnus-bridge.el" -l "$CLIENT_EL" \
   >"$EMACS_LOG" 2>&1 &
 EMACS_PID=$!
@@ -169,15 +186,16 @@ for c in cs or []:
     if c.get("name")==name:
         v=c.get(key); print("" if v is None else v); break' "$1" "$2"; }
 
-# --- assertion (i): both agents are live on remote transport, flavor emacs --
+# --- assertion (i): all agents are live on remote transport, flavor emacs ---
 live=n
 for _ in $(seq 40); do
   if [ "$(contacts | cfield wolf-sim status)" = "live" ] &&
-     [ "$(contacts | cfield deer-sim status)" = "live" ]; then live=y; break; fi
+     [ "$(contacts | cfield deer-sim status)" = "live" ] &&
+     [ "$(contacts | cfield lynx-sim status)" = "live" ]; then live=y; break; fi
   sleep 0.25
 done
-if [ "$live" = y ]; then ok "Claude + Codex agents registered live via the emacs client"
-else bad "one or both simulated agents never went live"; echo "--- emacs.log ---"; cat "$EMACS_LOG"; echo "--- server.log ---"; tail -30 "$LOG"; fi
+if [ "$live" = y ]; then ok "Claude + Codex + Antigravity agents registered live via the emacs client"
+else bad "one or more simulated agents never went live"; echo "--- emacs.log ---"; cat "$EMACS_LOG"; echo "--- server.log ---"; tail -30 "$LOG"; fi
 
 C=$(contacts)
 [ "$(printf '%s' "$C" | cfield wolf-sim transport)" = "remote" ] \
@@ -191,6 +209,8 @@ RCID=$(printf '%s' "$C" | cfield wolf-sim id)
 [ -n "$RCID" ] && ok "resolved wolf-sim contact id ($RCID)" || bad "no contact id for wolf-sim"
 DCID=$(printf '%s' "$C" | cfield deer-sim id)
 [ -n "$DCID" ] && ok "resolved deer-sim contact id ($DCID)" || bad "no contact id for deer-sim"
+GCID=$(printf '%s' "$C" | cfield lynx-sim id)
+[ -n "$GCID" ] && ok "resolved lynx-sim contact id ($GCID)" || bad "no contact id for lynx-sim"
 
 # --- pair a device so we can drive the phone send API ----------------------
 CODE=$(curl -s "${LOCAL_AUTH[@]}" -X POST "$BASE/local/pair" | sed -n 's/.*"code":"\([0-9]*\)".*/\1/p')
@@ -260,6 +280,35 @@ if [ "$codex_forwarded" = y ]; then
   ok "duplicated Codex completion reached phone history exactly once"
 else
   bad "Codex completion did not reach phone history exactly once (count=${COUNT:-0})"
+  echo "--- emacs.log tail ---"; tail -30 "$EMACS_LOG"
+  echo "--- server.log tail ---"; tail -30 "$LOG"
+fi
+
+# --- assertion (v): duplicated Antigravity reply is forwarded exactly once --
+AGY_NONCE="AGYXREPLYX4D8"
+python3 - "$AGY_TRACE" "$AGY_NONCE" <<'PY'
+import datetime, json, sys
+path, text = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+record = {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+          "status": "DONE", "created_at": now, "content": text}
+with open(path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    f.write(json.dumps(record, separators=(",", ":")) + "\n")
+PY
+agy_forwarded=n
+for _ in $(seq 40); do
+  COUNT=$(curl -s "${DEV_AUTH[@]}" "$BASE/api/history?since=0" | python3 -c 'import json,sys
+data=json.load(sys.stdin); aid,text=sys.argv[1:]
+print(sum(1 for e in data.get("events", [])
+          if e.get("type")=="reply" and e.get("agent")==aid and e.get("text")==text))' "$GCID" "$AGY_NONCE" 2>/dev/null || echo 0)
+  if [ "$COUNT" = "1" ]; then agy_forwarded=y; break; fi
+  sleep 0.25
+done
+if [ "$agy_forwarded" = y ]; then
+  ok "duplicated Antigravity completion reached phone history exactly once"
+else
+  bad "Antigravity completion did not reach phone history exactly once (count=${COUNT:-0})"
   echo "--- emacs.log tail ---"; tail -30 "$EMACS_LOG"
   echo "--- server.log tail ---"; tail -30 "$LOG"
 fi

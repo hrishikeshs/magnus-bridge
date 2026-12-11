@@ -18,9 +18,9 @@ phone ⇄ bridge daemon ⇄ magnus-bridge ⇄ Magnus vterms
 
 The daemon never reaches into Emacs. Emacs registers its live agents, attests
 their readiness, drains daemon-authored messages into their terminals, and
-acknowledges only deliveries it actually typed. For Magnus-owned Codex TUIs,
-the adapter also tails the provider's durable rollout and forwards only final
-`task_complete` replies back to the phone.
+acknowledges only deliveries it actually typed. For Magnus-owned Codex and
+Antigravity TUIs, the adapter also tails the provider's durable JSONL
+transcript and forwards replies back to the phone.
 
 ## Install both halves
 
@@ -93,13 +93,15 @@ audit log, paired-device tokens, and tailnet boundary.
 
 ## Provider boundary
 
-The adapter hosts both Claude Code and Codex sessions that remain owned by
-Magnus. Inbound text uses Magnus's single terminal FIFO for both providers, so
-Bridge never becomes a second TUI owner. Claude's terminal behavior is
-unchanged. Codex outbound delivery reads only complete `task_complete` JSONL
-records, starts existing rollouts at EOF (no history replay), follows rollout
-continuations, retains partial lines, resets safely after truncation, serializes
-final replies in rollout order, and deduplicates turn IDs.
+The adapter hosts Claude Code, Codex, and Antigravity (`agy`) sessions that
+remain owned by Magnus. Inbound text uses Magnus's single terminal FIFO for
+all providers, so Bridge never becomes a second TUI owner. Claude's terminal
+behavior is unchanged. Codex outbound delivery reads complete `task_complete`
+JSONL records and Antigravity outbound delivery reads completed
+`PLANNER_RESPONSE` records with visible text; both start existing files at EOF
+(no history replay), guard reset/replaced files with a timestamp floor, retain
+partial lines, serialize replies in transcript order, and deduplicate turn/step
+IDs.
 
 Use `bridge codex-tui` instead when Bridge—not Magnus—should own the interactive
 Codex process in tmux.

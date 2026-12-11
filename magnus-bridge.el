@@ -14,10 +14,10 @@
 
 ;;; Commentary:
 
-;; magnus-bridge hosts Magnus-managed Claude Code and Codex agents on the separate
-;; bridge daemon.  The daemon owns the phone app, identity, history,
-;; delivery, and prompt semantics; this package only adapts live Magnus
-;; vterms to its remote transport.  One daemon, one phone app, N
+;; magnus-bridge hosts Magnus-managed Claude Code, Codex, and Antigravity
+;; agents on the separate bridge daemon.  The daemon owns the phone app,
+;; identity, history, delivery, and prompt semantics; this package only adapts
+;; live Magnus vterms to its remote transport.  One daemon, one phone app, N
 ;; environments — Emacs is one place agents can live.
 ;;
 ;; The daemon owns a pluggable transport layer (see the sibling repo's
@@ -66,6 +66,7 @@
 (declare-function magnus-instance-buffer "magnus-instances" (instance))
 (declare-function magnus-instance-provider "magnus-instances" (instance))
 (declare-function magnus-codex-trace-file "magnus-provider-codex" (instance))
+(declare-function magnus-agy-trace-file "magnus-provider-agy" (instance))
 
 ;; Late-bound vterm API (default typist only).
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
@@ -149,7 +150,17 @@ Called with one hosted-contact plist and returns a file name or nil.  The
 default resolves the contact's Magnus instance and asks the Codex provider.
 Tests rebind it to deterministic scratch rollouts.")
 
+(defvar magnus-bridge-agy-trace-file-function
+  'magnus-bridge--default-agy-trace-file
+  "Function returning the current transcript JSONL file for an Antigravity contact.
+Called with one hosted-contact plist and returns a file name or nil.  The
+default resolves the contact's Magnus instance and asks the Antigravity
+provider.  Tests rebind it to deterministic scratch transcripts.")
+
 ;;; Fixed limits ------------------------------------------------------------
+
+(defconst magnus-bridge--supported-providers '(claude codex agy)
+  "Magnus provider symbols supported by this Bridge adapter.")
 
 (defconst magnus-bridge--approve-keys '("1" "2" "3" "y" "n" "esc")
   "The only keystrokes a key delivery may carry.
@@ -229,6 +240,12 @@ mis-maps to the wrong instance.")
 
 (defvar magnus-bridge--codex-states (make-hash-table :test #'equal)
   "Per-contact Codex rollout cursors, queues, pending sends, and seen turns.")
+
+(defvar magnus-bridge--agy-sent-count 0
+  "How many Antigravity replies this client has forwarded since connect.")
+
+(defvar magnus-bridge--agy-states (make-hash-table :test #'equal)
+  "Per-contact Antigravity transcript cursors, queues, pending sends, and turns.")
 
 ;;; Lockfile ----------------------------------------------------------------
 
@@ -344,7 +361,7 @@ Each plist carries identity, provider, session, directory, and buffer."
   (let ((sid (plist-get agent :session-id))
         (dir (plist-get agent :directory))
         (provider (or (plist-get agent :provider) 'claude)))
-    (and (memq provider '(claude codex))
+    (and (memq provider magnus-bridge--supported-providers)
          (stringp sid) (not (string-empty-p sid))
          (stringp dir) (not (string-empty-p dir)))))
 
@@ -352,7 +369,7 @@ Each plist carries identity, provider, session, directory, and buffer."
   "Return a concise reason AGENT cannot use terminal protocol v1."
   (let ((provider (or (plist-get agent :provider) 'claude)))
     (cond
-     ((not (memq provider '(claude codex)))
+     ((not (memq provider magnus-bridge--supported-providers))
       (format "provider `%s' is unsupported" provider))
      ((not (and (stringp (plist-get agent :session-id))
                 (not (string-empty-p (plist-get agent :session-id)))))
@@ -508,7 +525,7 @@ never binds to the wrong instance."
                   magnus-bridge--ttl (or (alist-get 'ttl_s body) 30)
                   magnus-bridge--lease-since (float-time)
                   magnus-bridge--backoff magnus-bridge--backoff-min)
-            (magnus-bridge--sync-codex-states)
+            (magnus-bridge--sync-trace-states)
             (magnus-bridge--start-attest gen)
             (magnus-bridge--drain gen)
             (message "magnus-bridge: connected, hosting %d agent%s (ttl %ds)"
@@ -523,71 +540,100 @@ never binds to the wrong instance."
               (message "magnus-bridge: update bridge for remote transport"))
           (magnus-bridge--schedule-retry gen))))))
 
-;;; Codex completion forwarding --------------------------------------------
+;;; Provider transcript completion forwarding -------------------------------
 
 (defun magnus-bridge--default-codex-trace-file (contact)
   "Return the current rollout JSONL file for Codex CONTACT, or nil."
   (when (fboundp 'magnus-codex-trace-file)
-    (when-let ((instance
-                (magnus-bridge--buffer-instance
-                 (plist-get contact :buffer))))
+    (when-let* ((instance
+                 (magnus-bridge--buffer-instance
+                  (plist-get contact :buffer))))
       (magnus-codex-trace-file instance))))
 
-(defun magnus-bridge--codex-trace-file (contact)
-  "Resolve CONTACT's rollout through the injectable Codex trace seam."
-  (ignore-errors
-    (funcall magnus-bridge-codex-trace-file-function contact)))
+(defun magnus-bridge--default-agy-trace-file (contact)
+  "Return the current transcript JSONL file for Antigravity CONTACT, or nil."
+  (when (fboundp 'magnus-agy-trace-file)
+    (when-let* ((instance
+                 (magnus-bridge--buffer-instance
+                  (plist-get contact :buffer))))
+      (magnus-agy-trace-file instance))))
 
-(defun magnus-bridge--codex-file-size (file)
+(defun magnus-bridge--trace-provider-spec (provider)
+  "Return transcript-forwarding metadata plist for PROVIDER, or nil."
+  (pcase provider
+    ('codex
+     (list :states magnus-bridge--codex-states
+           :trace-file-fn magnus-bridge-codex-trace-file-function
+           :completion-fn #'magnus-bridge--codex-completion))
+    ('agy
+     (list :states magnus-bridge--agy-states
+           :trace-file-fn magnus-bridge-agy-trace-file-function
+           :completion-fn #'magnus-bridge--agy-completion))))
+
+(defun magnus-bridge--trace-file (contact)
+  "Resolve CONTACT's transcript file through its provider trace seam."
+  (when-let* ((spec (magnus-bridge--trace-provider-spec
+                     (plist-get contact :provider))))
+    (ignore-errors
+      (funcall (plist-get spec :trace-file-fn) contact))))
+
+(defun magnus-bridge--trace-file-size (file)
   "Return FILE's byte size, or nil when FILE is not currently readable."
   (when (and (stringp file) (file-readable-p file))
     (file-attribute-size (file-attributes file))))
 
-(defun magnus-bridge--new-codex-state (contact)
-  "Build a no-replay rollout cursor for Codex CONTACT.
-An already-existing file starts at EOF.  When no file exists yet, the first
-file that appears may be either a genuinely new rollout or restored history;
-the timestamp floor keeps restored completions from being replayed."
-  (let* ((file (magnus-bridge--codex-trace-file contact))
-         (size (and file (magnus-bridge--codex-file-size file))))
+(defun magnus-bridge--parse-timestamp (timestamp)
+  "Parse ISO-8601 TIMESTAMP into float seconds since epoch, or nil."
+  (and (stringp timestamp)
+       (not (string-empty-p timestamp))
+       (ignore-errors (float-time (date-to-time timestamp)))))
+
+(defun magnus-bridge--new-trace-state (contact)
+  "Build a no-replay transcript cursor for CONTACT.
+An already-existing file starts at EOF.  When no file exists yet, or when a
+file is later replaced or truncated, the timestamp floor keeps restored
+history from being replayed."
+  (let* ((file (magnus-bridge--trace-file contact))
+         (size (and file (magnus-bridge--trace-file-size file))))
     (list :session-id (plist-get contact :session-id)
           :file (and size file)
           :offset size
-          ;; Codex timestamps every rollout record.  Keep a monotonic floor
-          ;; so a late-appearing, replaced, or truncated JSONL can be scanned
-          ;; without turning all of its historical task_complete records into
-          ;; fresh phone replies.  A small grace covers timestamp rounding at
-          ;; connect while the turn that caused the new rollout is completing.
           :floor (- (float-time) 2.0)
           :carry ""
+          :filter-carry nil
           :queue nil
           :pending nil
           :seen nil)))
 
-(defun magnus-bridge--sync-codex-states ()
-  "Reconcile rollout state with the currently hosted Codex contacts.
+(defun magnus-bridge--sync-provider-states (provider)
+  "Reconcile transcript cursor state for hosted contacts of PROVIDER.
 Existing cursors survive a lease re-hello so a reply completed during the
 short reconnect is not skipped.  Pending HTTP calls are released for retry;
 their generation guards make their late callbacks harmless."
-  (let ((live-ids nil) (remove-ids nil))
-    (dolist (contact magnus-bridge--contacts)
-      (when (eq (plist-get contact :provider) 'codex)
-        (let* ((id (plist-get contact :id))
-               (session-id (plist-get contact :session-id))
-               (state (gethash id magnus-bridge--codex-states)))
-          (push id live-ids)
-          (if (and state
-                   (equal session-id (plist-get state :session-id)))
-              (puthash id (plist-put state :pending nil)
-                       magnus-bridge--codex-states)
-            (puthash id (magnus-bridge--new-codex-state contact)
-                     magnus-bridge--codex-states)))))
-    (maphash (lambda (id _state)
-               (unless (member id live-ids) (push id remove-ids)))
-             magnus-bridge--codex-states)
-    (dolist (id remove-ids) (remhash id magnus-bridge--codex-states))))
+  (when-let* ((spec (magnus-bridge--trace-provider-spec provider))
+              (table (plist-get spec :states)))
+    (let ((live-ids nil) (remove-ids nil))
+      (dolist (contact magnus-bridge--contacts)
+        (when (eq (plist-get contact :provider) provider)
+          (let* ((id (plist-get contact :id))
+                 (session-id (plist-get contact :session-id))
+                 (state (gethash id table)))
+            (push id live-ids)
+            (if (and state
+                     (equal session-id (plist-get state :session-id)))
+                (puthash id (plist-put state :pending nil) table)
+              (puthash id (magnus-bridge--new-trace-state contact) table)))))
+      (maphash (lambda (id _state)
+                 (unless (member id live-ids) (push id remove-ids)))
+               table)
+      (dolist (id remove-ids) (remhash id table)))))
 
-(defun magnus-bridge--codex-read-bytes (file offset)
+(defun magnus-bridge--sync-trace-states ()
+  "Reconcile transcript cursor state for all client-tailed providers."
+  (magnus-bridge--sync-provider-states 'codex)
+  (magnus-bridge--sync-provider-states 'agy))
+
+(defun magnus-bridge--trace-read-bytes (file offset)
   "Return FILE bytes from OFFSET to the current EOF, or nil on failure."
   (condition-case nil
       (with-temp-buffer
@@ -606,18 +652,35 @@ their generation guards make their late callbacks harmless."
       (let* ((payload (alist-get 'payload entry))
              (turn-id (alist-get 'turn_id payload))
              (text (alist-get 'last_agent_message payload))
-             (timestamp (alist-get 'timestamp entry))
              (completed-at
-              (and (stringp timestamp)
-                   (ignore-errors (float-time (date-to-time timestamp))))))
+              (magnus-bridge--parse-timestamp (alist-get 'timestamp entry))))
         (when (and (equal (alist-get 'type payload) "task_complete")
                    (stringp turn-id) (not (string-empty-p turn-id))
                    (stringp text) (not (string-empty-p (string-trim text)))
                    completed-at)
-          (list :turn-id turn-id :text text
+          (list :turn-id turn-id :text text :completed-at completed-at))))))
+
+(defun magnus-bridge--agy-completion (line)
+  "Parse JSONL LINE and return an Antigravity reply completion plist, or nil."
+  (let ((entry (ignore-errors
+                 (json-parse-string
+                  (decode-coding-string (string-remove-suffix "\r" line) 'utf-8)
+                  :object-type 'alist :array-type 'list))))
+    (when (equal (alist-get 'type entry) "PLANNER_RESPONSE")
+      (let* ((status (alist-get 'status entry))
+             (step-index (alist-get 'step_index entry))
+             (text (alist-get 'content entry))
+             (completed-at
+              (magnus-bridge--parse-timestamp (alist-get 'created_at entry))))
+        (when (and (or (null status) (equal status "DONE"))
+                   (integerp step-index)
+                   (stringp text) (not (string-empty-p (string-trim text)))
+                   completed-at)
+          (list :turn-id (format "agy-step:%d" step-index)
+                :text text
                 :completed-at completed-at))))))
 
-(defun magnus-bridge--codex-known-turn-p (state turn-id)
+(defun magnus-bridge--trace-known-turn-p (state turn-id)
   "Return non-nil when STATE already owns TURN-ID in any delivery phase."
   (or (member turn-id (plist-get state :seen))
       (member turn-id (plist-get state :pending))
@@ -625,41 +688,57 @@ their generation guards make their late callbacks harmless."
                :key (lambda (item) (plist-get item :turn-id))
                :test #'equal)))
 
-(defun magnus-bridge--codex-enqueue-lines (state lines)
-  "Add new task-complete records from JSONL LINES to STATE's queue."
-  (dolist (line lines state)
-    (when-let ((completion (magnus-bridge--codex-completion line)))
-      (let ((completed-at (plist-get completion :completed-at))
-            (floor (plist-get state :floor)))
-        ;; The floor is the durable-in-memory stream watermark, independent
-        ;; of byte offsets.  It is what makes whole-file replacement safe:
-        ;; old turns are ignored while a genuinely new completion in the
-        ;; replacement still passes.  Equal timestamps remain eligible;
-        ;; turn-id dedup handles that rare boundary without dropping siblings.
-        (when (or (null floor) (>= completed-at floor))
-          (unless (magnus-bridge--codex-known-turn-p
-                   state (plist-get completion :turn-id))
-            (setq state
-                  (plist-put state :queue
-                             (append (plist-get state :queue)
-                                     (list completion)))))
-          (setq state (plist-put state :floor
-                                 (if floor
-                                     (max floor completed-at)
-                                   completed-at))))))))
+(defun magnus-bridge--trace-enqueue-lines
+    (state lines completion-fn &optional apply-floor filter-first)
+  "Add new completions parsed by COMPLETION-FN from LINES to STATE's queue.
+When APPLY-FLOOR is non-nil, ignore records older than STATE's timestamp
+floor.  When FILTER-FIRST is non-nil, apply that floor check to the first
+line only (finishing a partial line carried from a reset scan)."
+  (let ((first t))
+    (dolist (line lines state)
+      (let ((check-floor (or apply-floor (and first filter-first))))
+        (setq first nil)
+        (when-let* ((completion (funcall completion-fn line)))
+          (let ((completed-at (plist-get completion :completed-at))
+                (floor (plist-get state :floor)))
+            (when (or (not check-floor)
+                      (null floor)
+                      (>= completed-at floor))
+              (unless (magnus-bridge--trace-known-turn-p
+                       state (plist-get completion :turn-id))
+                (setq state
+                      (plist-put state :queue
+                                 (append (plist-get state :queue)
+                                         (list completion)))))
+              (setq state (plist-put state :floor
+                                     (if floor
+                                         (max floor completed-at)
+                                       completed-at))))))))))
 
-(defun magnus-bridge--codex-consume (state chunk)
-  "Consume appended unibyte CHUNK into STATE, retaining a partial JSONL line."
-  (let* ((data (concat (or (plist-get state :carry) "") chunk))
+(defun magnus-bridge--trace-consume (state chunk completion-fn &optional apply-floor)
+  "Consume appended unibyte CHUNK into STATE using COMPLETION-FN.
+Retains any trailing partial JSONL line.  APPLY-FLOOR enables timestamp
+floor filtering for records read from a reset stream."
+  (let* ((had-carry (not (string-empty-p (or (plist-get state :carry) ""))))
+         (filter-first (and had-carry (plist-get state :filter-carry)))
+         (data (concat (or (plist-get state :carry) "") chunk))
          (last-newline (cl-position ?\n data :from-end t)))
     (if (null last-newline)
-        (plist-put state :carry data)
-      (let ((lines (split-string (substring data 0 last-newline) "\n" t)))
-        (setq state (plist-put state :carry
-                               (substring data (1+ last-newline))))
-        (magnus-bridge--codex-enqueue-lines state lines)))))
+        (progn
+          (setq state (plist-put state :carry data))
+          (when apply-floor
+            (setq state (plist-put state :filter-carry t)))
+          state)
+      (let* ((lines (split-string (substring data 0 last-newline) "\n" t))
+             (tail (substring data (1+ last-newline))))
+        (setq state (plist-put state :carry tail))
+        (setq state (plist-put state :filter-carry
+                               (and apply-floor
+                                    (not (string-empty-p tail)))))
+        (magnus-bridge--trace-enqueue-lines
+         state lines completion-fn apply-floor filter-first)))))
 
-(defun magnus-bridge--codex-mark-sent (state turn-id)
+(defun magnus-bridge--trace-mark-sent (state turn-id)
   "Move TURN-ID from STATE's pending queue into its bounded seen ring."
   (let ((seen (cons turn-id (delete turn-id (plist-get state :seen)))))
     (when (> (length seen) magnus-bridge--seen-cap)
@@ -672,83 +751,117 @@ their generation guards make their late callbacks harmless."
                           :key (lambda (item) (plist-get item :turn-id))
                           :test #'equal))))
 
-(defun magnus-bridge--codex-send-result (gen contact-id turn-id code)
-  "Reconcile one Codex send for GEN, CONTACT-ID and TURN-ID with HTTP CODE."
+(defun magnus-bridge--record-trace-sent (provider)
+  "Increment the forwarded-reply counter for PROVIDER."
+  (pcase provider
+    ('codex (cl-incf magnus-bridge--codex-sent-count))
+    ('agy (cl-incf magnus-bridge--agy-sent-count))))
+
+(defun magnus-bridge--trace-send-result (gen provider contact-id turn-id code)
+  "Reconcile one send for GEN, PROVIDER, CONTACT-ID, and TURN-ID with HTTP CODE."
   (when (= gen magnus-bridge--generation)
-    (when-let ((state (gethash contact-id magnus-bridge--codex-states)))
+    (when-let* ((spec (magnus-bridge--trace-provider-spec provider))
+                (table (plist-get spec :states))
+                (state (gethash contact-id table)))
       (if (eql code 200)
           (progn
             (puthash contact-id
-                     (magnus-bridge--codex-mark-sent state turn-id)
-                     magnus-bridge--codex-states)
-            (cl-incf magnus-bridge--codex-sent-count))
-        ;; Keep the durable rollout-derived queue entry.  Releasing only the
-        ;; pending marker lets the next heartbeat retry after a daemon restart
-        ;; or transient localhost failure without rereading provider history.
+                     (magnus-bridge--trace-mark-sent state turn-id)
+                     table)
+            (magnus-bridge--record-trace-sent provider))
+        ;; Keep the durable transcript-derived queue entry.  Releasing only
+        ;; the pending marker lets the next heartbeat retry after a daemon
+        ;; restart or transient localhost failure without rereading history.
         (puthash contact-id
                  (plist-put state :pending
                             (delete turn-id (plist-get state :pending)))
-                 magnus-bridge--codex-states)))))
+                 table)))))
 
-(defun magnus-bridge--flush-codex-queue (contact gen)
-  "Forward queued final replies for Codex CONTACT under generation GEN."
-  (let* ((id (plist-get contact :id))
-         (state (gethash id magnus-bridge--codex-states)))
+(defun magnus-bridge--flush-trace-queue (contact gen)
+  "Forward queued replies for CONTACT under generation GEN."
+  (when-let* ((provider (plist-get contact :provider))
+              (spec (magnus-bridge--trace-provider-spec provider))
+              (table (plist-get spec :states))
+              (id (plist-get contact :id))
+              (state (gethash id table)))
     ;; One in flight per contact.  `url-retrieve' callbacks may complete out
-    ;; of order, so posting the whole queue concurrently can invert two final
-    ;; replies on the phone even though the rollout itself is ordered.
-    (when (and state (null (plist-get state :pending)))
-      (when-let ((item (car (plist-get state :queue))))
+    ;; of order, so posting the whole queue concurrently can invert two
+    ;; replies on the phone even though the transcript itself is ordered.
+    (when (null (plist-get state :pending))
+      (when-let* ((item (car (plist-get state :queue))))
         (let ((turn-id (plist-get item :turn-id)))
           (setq state (plist-put state :pending (list turn-id)))
-          (puthash id state magnus-bridge--codex-states)
+          (puthash id state table)
           (magnus-bridge--request
            "POST" "/local/send"
            (list :contact id :text (plist-get item :text))
            (lambda (code _body)
-             (magnus-bridge--codex-send-result
-              gen id turn-id code))))))))
+             (magnus-bridge--trace-send-result
+              gen provider id turn-id code))))))))
 
-(defun magnus-bridge--poll-codex-contact (contact gen)
-  "Read and forward new final completions for Codex CONTACT under GEN."
-  (let* ((id (plist-get contact :id))
-         (state (or (gethash id magnus-bridge--codex-states)
-                    (magnus-bridge--new-codex-state contact)))
-         (file (magnus-bridge--codex-trace-file contact))
-         (size (and file (magnus-bridge--codex-file-size file))))
-    (puthash id state magnus-bridge--codex-states)
-    (when size
-      (let* ((same-file (equal file (plist-get state :file)))
-             (old-offset (plist-get state :offset))
-             (truncated (and same-file (integerp old-offset)
-                             (> old-offset size)))
-             (reset-stream (or (not same-file) truncated))
-             (offset (if (and same-file (integerp old-offset)
-                              (<= old-offset size))
-                         old-offset
-                       0))
-             (chunk (and (< offset size)
-                         (magnus-bridge--codex-read-bytes file offset))))
-        (when reset-stream
-          (setq state (plist-put state :file file))
-          (setq state (plist-put state :carry ""))
-          (setq state (plist-put state :offset offset)))
-        (when chunk
-          ;; Advance by bytes actually read, not by a pre-read stat: Codex may
-          ;; append concurrently, and the next tick must begin exactly where
-          ;; this literal read ended.
-          (setq state (plist-put state :offset (+ offset (length chunk))))
-          (setq state (magnus-bridge--codex-consume state chunk))
-          (puthash id state magnus-bridge--codex-states))))
-    (magnus-bridge--flush-codex-queue contact gen)))
+(defun magnus-bridge--poll-trace-contact (contact gen)
+  "Read and forward new completions for CONTACT under generation GEN."
+  (when-let* ((provider (plist-get contact :provider))
+              (spec (magnus-bridge--trace-provider-spec provider))
+              (table (plist-get spec :states))
+              (completion-fn (plist-get spec :completion-fn)))
+    (let* ((id (plist-get contact :id))
+           (state (or (gethash id table)
+                      (magnus-bridge--new-trace-state contact)))
+           (file (magnus-bridge--trace-file contact))
+           (size (and file (magnus-bridge--trace-file-size file))))
+      (puthash id state table)
+      (when size
+        (let* ((same-file (equal file (plist-get state :file)))
+               (old-offset (plist-get state :offset))
+               (truncated (and same-file (integerp old-offset)
+                               (> old-offset size)))
+               (reset-stream (or (not same-file) truncated))
+               (offset (if (and same-file (integerp old-offset)
+                                (<= old-offset size))
+                           old-offset
+                         0))
+               (chunk (and (< offset size)
+                           (magnus-bridge--trace-read-bytes file offset))))
+          (when reset-stream
+            (setq state (plist-put state :file file))
+            (setq state (plist-put state :carry ""))
+            (setq state (plist-put state :filter-carry nil))
+            (setq state (plist-put state :offset offset))
+            (puthash id state table))
+          (when chunk
+            ;; Advance by bytes actually read, not by a pre-read stat: the
+            ;; provider may append concurrently, and the next tick must begin
+            ;; exactly where this literal read ended.  Only reset scans
+            ;; (late-appearing, replaced, or truncated files read from byte
+            ;; zero) enforce the timestamp floor so normal live appends whose
+            ;; step started before connect are never dropped.
+            (setq state (plist-put state :offset (+ offset (length chunk))))
+            (setq state (magnus-bridge--trace-consume
+                         state chunk completion-fn reset-stream))
+            (puthash id state table))))
+      (magnus-bridge--flush-trace-queue contact gen))))
 
-(defun magnus-bridge--poll-codex-completions (gen)
-  "Poll every hosted Codex rollout for final replies under generation GEN."
+(defun magnus-bridge--poll-provider-completions (provider gen)
+  "Poll every hosted PROVIDER transcript for replies under generation GEN."
   (when (and magnus-bridge--connected
              (= gen magnus-bridge--generation))
     (dolist (contact magnus-bridge--contacts)
-      (when (eq (plist-get contact :provider) 'codex)
-        (magnus-bridge--poll-codex-contact contact gen)))))
+      (when (eq (plist-get contact :provider) provider)
+        (magnus-bridge--poll-trace-contact contact gen)))))
+
+(defun magnus-bridge--poll-codex-completions (gen)
+  "Poll every hosted Codex rollout for final replies under generation GEN."
+  (magnus-bridge--poll-provider-completions 'codex gen))
+
+(defun magnus-bridge--poll-agy-completions (gen)
+  "Poll every hosted Antigravity transcript for replies under generation GEN."
+  (magnus-bridge--poll-provider-completions 'agy gen))
+
+(defun magnus-bridge--poll-trace-completions (gen)
+  "Poll all client-tailed provider transcripts under generation GEN."
+  (magnus-bridge--poll-codex-completions gen)
+  (magnus-bridge--poll-agy-completions gen))
 
 ;;; Attest ------------------------------------------------------------------
 
@@ -786,7 +899,7 @@ their generation guards make their late callbacks harmless."
         ;; offline daemon-side as the old lease dies — the designed
         ;; lifecycle, since the protocol has no goodbye verb.
         (magnus-bridge--hello)
-      (magnus-bridge--poll-codex-completions gen)
+      (magnus-bridge--poll-trace-completions gen)
       (magnus-bridge--post-attest gen))))
 
 (defun magnus-bridge--post-attest (gen)
@@ -1020,10 +1133,12 @@ heartbeat and delivery drain loop."
           magnus-bridge--contacts nil
           magnus-bridge--seen nil
           magnus-bridge--codex-sent-count 0
+          magnus-bridge--agy-sent-count 0
           magnus-bridge--skip-warned nil
           magnus-bridge--typed-count 0
           magnus-bridge--backoff magnus-bridge--backoff-min)
     (clrhash magnus-bridge--codex-states)
+    (clrhash magnus-bridge--agy-states)
     (magnus-bridge--hello)
     (message "magnus-bridge: connecting to 127.0.0.1:%d…"
              magnus-bridge--port)))
@@ -1037,11 +1152,12 @@ no goodbye verb; a dropped client is byte-for-byte an offline contact."
     (setq magnus-bridge--connected nil
           magnus-bridge--contacts nil)
     (clrhash magnus-bridge--codex-states)
+    (clrhash magnus-bridge--agy-states)
     (message "magnus-bridge: disconnected (agents expire with the lease)")))
 
 ;;;###autoload
 (define-minor-mode magnus-bridge-mode
-  "Globally host live Magnus Claude and Codex agents on the bridge daemon.
+  "Globally host live Magnus Claude, Codex, and Antigravity agents on Bridge.
 
 The bridge daemon must already be running.  Enable with
 `bridge install-daemon' or `bridge serve'; pairing, exposure, and
@@ -1063,7 +1179,8 @@ lockdown remain responsibilities of the `bridge' command-line tool."
   (if (not magnus-bridge--connected)
       (message "magnus-bridge: disconnected")
     (message (concat "magnus-bridge: connected · lease %s · hosting %d "
-                     "agent%s · %d deliveries typed · %d Codex replies sent")
+                     "agent%s · %d deliveries typed · %d Codex · "
+                     "%d Antigravity replies sent")
              (if magnus-bridge--lease
                  (format "%ds old"
                          (round (- (float-time)
@@ -1072,7 +1189,8 @@ lockdown remain responsibilities of the `bridge' command-line tool."
              (length magnus-bridge--contacts)
              (if (= 1 (length magnus-bridge--contacts)) "" "s")
              magnus-bridge--typed-count
-             magnus-bridge--codex-sent-count)))
+             magnus-bridge--codex-sent-count
+             magnus-bridge--agy-sent-count)))
 
 (provide 'magnus-bridge)
 
