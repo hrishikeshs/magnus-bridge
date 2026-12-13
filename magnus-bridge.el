@@ -130,6 +130,12 @@ explicit."
   :type 'number
   :group 'magnus-bridge)
 
+(defcustom magnus-bridge-session-sync-interval 1.5
+  "Seconds between fast session-ID checks while a live agent is booting.
+Self-cancels as soon as all active instances become hostable."
+  :type 'number
+  :group 'magnus-bridge)
+
 ;;; Injectable seams --------------------------------------------------------
 
 (defvar magnus-bridge-roster-function
@@ -230,6 +236,9 @@ when it no longer matches — the guard against zombie or doubled loops.")
 
 (defvar magnus-bridge--trace-timer nil
   "Repeating provider transcript poll timer, or nil.")
+
+(defvar magnus-bridge--sync-timer nil
+  "Short-lived session-ID watch timer while an active agent is booting, or nil.")
 
 (defvar magnus-bridge--contacts nil
   "Hosted agents as plists with daemon identity and Magnus signature.
@@ -434,7 +443,47 @@ becomes a no-op; the attest timer is cancelled and the lease dropped."
   (when magnus-bridge--trace-timer
     (cancel-timer magnus-bridge--trace-timer)
     (setq magnus-bridge--trace-timer nil))
+  (when magnus-bridge--sync-timer
+    (cancel-timer magnus-bridge--sync-timer)
+    (setq magnus-bridge--sync-timer nil))
   (setq magnus-bridge--lease nil))
+
+(defun magnus-bridge--unhosted-session-pending-p ()
+  "Return non-nil if any active supported Magnus instance awaits a session ID."
+  (cl-some (lambda (agent)
+             (let ((provider (or (plist-get agent :provider) 'claude))
+                   (sid (plist-get agent :session-id))
+                   (dir (plist-get agent :directory)))
+               (and (memq provider magnus-bridge--supported-providers)
+                    (stringp dir) (not (string-empty-p dir))
+                    (not (and (stringp sid) (not (string-empty-p sid)))))))
+           (funcall magnus-bridge-roster-function)))
+
+(defun magnus-bridge--session-sync-tick (gen)
+  "Check whether a booting instance captured its session ID under GEN."
+  (when (and magnus-bridge--connected
+             (= gen magnus-bridge--generation))
+    (cond
+     ((not (equal (magnus-bridge--live-signatures)
+                  (magnus-bridge--hosted-signatures)))
+      (magnus-bridge--hello))
+     ((not (magnus-bridge--unhosted-session-pending-p))
+      (when magnus-bridge--sync-timer
+        (cancel-timer magnus-bridge--sync-timer)
+        (setq magnus-bridge--sync-timer nil))))))
+
+(defun magnus-bridge-schedule-roster-sync (&optional gen)
+  "Arm a fast session-ID join watch under GEN while an agent is booting."
+  (let ((target-gen (or gen magnus-bridge--generation)))
+    (when (and magnus-bridge--connected
+               (= target-gen magnus-bridge--generation)
+               (null magnus-bridge--sync-timer)
+               (magnus-bridge--unhosted-session-pending-p))
+      (setq magnus-bridge--sync-timer
+            (run-with-timer
+             magnus-bridge-session-sync-interval
+             magnus-bridge-session-sync-interval
+             (lambda () (magnus-bridge--session-sync-tick target-gen)))))))
 
 (defun magnus-bridge--schedule-retry (gen)
   "Schedule a re-hello after the current backoff, then grow the backoff.
@@ -499,24 +548,20 @@ roster simply retries on the backoff clock so agents can appear later."
       (message "magnus-bridge: %d agents hostable, hosting the first %d"
                (length ok) magnus-bridge--max-agents)
       (setq ok (cl-subseq ok 0 magnus-bridge--max-agents)))
-    (if (null ok)
-        (progn
-          (message "magnus-bridge: no hostable Magnus agents yet")
-          (magnus-bridge--schedule-retry gen))
-      (let ((agents (vconcat
-                     (mapcar (lambda (a)
-                               (list :name (plist-get a :name)
-                                     :directory (plist-get a :directory)
-                                     :session_id (plist-get a :session-id)
-                                     :provider (symbol-name
-                                                (or (plist-get a :provider)
-                                                    'claude))))
-                             ok))))
-        (magnus-bridge--request
-         "POST" "/local/transport/hello"
-         (list :transport magnus-bridge-flavor :agents agents)
-         (lambda (code body)
-           (magnus-bridge--on-hello gen ok code body)))))))
+    (let ((agents (vconcat
+                   (mapcar (lambda (a)
+                             (list :name (plist-get a :name)
+                                   :directory (plist-get a :directory)
+                                   :session_id (plist-get a :session-id)
+                                   :provider (symbol-name
+                                              (or (plist-get a :provider)
+                                                  'claude))))
+                           ok))))
+      (magnus-bridge--request
+       "POST" "/local/transport/hello"
+       (list :transport magnus-bridge-flavor :agents agents)
+       (lambda (code body)
+         (magnus-bridge--on-hello gen ok code body))))))
 
 (defun magnus-bridge--on-hello (gen ok code body)
   "Handle the hello response for GEN.
@@ -551,7 +596,9 @@ never binds to the wrong instance."
             (magnus-bridge--start-attest gen)
             (magnus-bridge-mobile-start gen)
             (magnus-bridge-intents-start gen)
-            (magnus-bridge--drain gen)
+            (magnus-bridge-schedule-roster-sync gen)
+            (when magnus-bridge--contacts
+              (magnus-bridge--drain gen))
             (message "magnus-bridge: connected, hosting %d agent%s (ttl %ds)"
                      (length magnus-bridge--contacts)
                      (if (= 1 (length magnus-bridge--contacts)) "" "s")

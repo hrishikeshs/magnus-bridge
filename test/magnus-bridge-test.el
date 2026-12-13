@@ -152,10 +152,13 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (cancel-timer magnus-bridge--attest-timer))
   (when magnus-bridge--trace-timer
     (cancel-timer magnus-bridge--trace-timer))
+  (when magnus-bridge--sync-timer
+    (cancel-timer magnus-bridge--sync-timer))
   (setq magnus-bridge--connected nil
         magnus-bridge-mode nil
         magnus-bridge--attest-timer nil
         magnus-bridge--trace-timer nil
+        magnus-bridge--sync-timer nil
         magnus-bridge--lease nil
         magnus-bridge--contacts nil
         magnus-bridge--seen nil
@@ -966,6 +969,46 @@ CONTACTS-SPEC is a list of (ID . NAME) the daemon returns in order."
     (let ((act (mbct--find "/local/transport/activity")))
       (should act)
       (should (eq :false (plist-get (nth 2 act) :active))))))
+
+(mbct-deftest magnus-bridge-test-empty-roster-obtains-mobile-magnus-lease
+  ;; When 0 hostable agents are running (e.g. all archived), Emacs still
+  ;; obtains an idle lease so Mobile Magnus (+ New / Resurrect / DND) stays up,
+  ;; without starting an empty mail long-poll.
+  (setq mbct--roster nil)
+  (magnus-bridge-mode 1)
+  (let ((hello (mbct--find "hello")))
+    (should hello)
+    (should (= 0 (length (plist-get (nth 2 hello) :agents)))))
+  (mbct--hello-ok nil "idle-lease")
+  (should (equal "idle-lease" magnus-bridge--lease))
+  (should (null magnus-bridge--contacts))
+  (should-not (mbct--find "mail"))
+  ;; Empty attest keeps the 0-agent lease fresh.
+  (magnus-bridge--post-attest magnus-bridge--generation)
+  (let ((attest (mbct--find "attest")))
+    (should attest)
+    (should (= 0 (length (plist-get (nth 2 attest) :states))))))
+
+(mbct-deftest magnus-bridge-test-pending-session-sync-accelerates-join
+  ;; A newly spawned agent starts without a session ID; the fast session-sync
+  ;; watch detects session capture and triggers re-hello immediately.
+  (let* ((pending (plist-put (mbct--agent "i-new" "calm-wolf" 'agy)
+                             :session-id nil)))
+    (setq mbct--roster (list pending))
+    (magnus-bridge-mode 1)
+    (mbct--hello-ok nil "lease-before-sid")
+    (should (timerp magnus-bridge--sync-timer))
+    ;; Simulate Magnus capturing the session ID 1.5s later.
+    (setq mbct--roster
+          (list (plist-put (copy-sequence pending) :session-id "sid-123")))
+    (setq mbct--requests nil)
+    (magnus-bridge--session-sync-tick magnus-bridge--generation)
+    (let ((hello (mbct--find "hello")))
+      (should hello)
+      (should (= 1 (length (plist-get (nth 2 hello) :agents))))
+      (should (equal "sid-123"
+                     (plist-get (aref (plist-get (nth 2 hello) :agents) 0)
+                                :session_id))))))
 
 (provide 'magnus-bridge-test)
 

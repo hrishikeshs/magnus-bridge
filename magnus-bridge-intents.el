@@ -27,6 +27,8 @@
                   (method path body callback))
 (declare-function magnus-bridge--fail-rehello "magnus-bridge" ())
 (declare-function magnus-bridge--hello "magnus-bridge" ())
+(declare-function magnus-bridge-schedule-roster-sync "magnus-bridge"
+                  (&optional gen))
 (declare-function magnus-bridge--live-signatures "magnus-bridge" ())
 (declare-function magnus-bridge--hosted-signatures "magnus-bridge" ())
 (declare-function magnus-bridge-mobile--publish "magnus-bridge-mobile"
@@ -253,9 +255,11 @@
              (= generation magnus-bridge--generation))
     (setq magnus-bridge-intents--refresh-needed nil)
     (magnus-bridge-mobile--publish generation)
-    (when (not (equal (magnus-bridge--live-signatures)
-                      (magnus-bridge--hosted-signatures)))
-      (magnus-bridge--hello))))
+    (if (not (equal (magnus-bridge--live-signatures)
+                    (magnus-bridge--hosted-signatures)))
+        (magnus-bridge--hello)
+      (when (fboundp 'magnus-bridge-schedule-roster-sync)
+        (magnus-bridge-schedule-roster-sync generation)))))
 
 (defun magnus-bridge-intents--post-outcome (generation intent-id outcome)
   "Post cached OUTCOME for INTENT-ID under GENERATION."
