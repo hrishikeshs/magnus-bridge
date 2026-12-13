@@ -241,7 +241,15 @@
                      (findings (append (alist-get 'findings (car rounds)) nil)))
                 (should (equal (alist-get 'markdown (car rounds))
                                "Please fix the issue"))
-                (should (equal (alist-get 'id (car findings)) "B1"))))))
+                (should (equal (alist-get 'id (car findings)) "B1")))
+              ;; Nullable fields must serialize as JSON null, never `{}`
+              ;; (Emacs `json-serialize' encodes Lisp nil as `{}`).
+              (let ((wire (json-serialize snapshot)))
+                (should-not (string-match-p ":{}" wire))
+                (should (string-match-p "\"model\":null" wire))
+                (should (string-match-p "\"bridge_contact_id\":null" wire))
+                (should (string-match-p "\"health\":null" wire))
+                (should (string-match-p "\"purged_at\":null" wire))))))
       (delete-directory project t))))
 
 (ert-deftest magnus-bridge-mobile-sanitizes-finding-identities ()

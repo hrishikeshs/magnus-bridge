@@ -103,6 +103,10 @@
   "Return JSON boolean representation for VALUE."
   (if value t :false))
 
+(defun magnus-bridge-mobile--json-null (value)
+  "Return VALUE for `json-serialize', encoding nil as `:null'."
+  (if (null value) :null value))
+
 (defun magnus-bridge-mobile--symbol-name (value &optional fallback)
   "Return VALUE as a string, or FALLBACK."
   (cond ((symbolp value) (symbol-name value))
@@ -195,31 +199,35 @@
          (health (and (fboundp 'magnus-health-get)
                       (ignore-errors (magnus-health-get instance)))))
     `((id . ,id)
-      (bridge_contact_id . ,(gethash id contacts))
+      (bridge_contact_id . ,(magnus-bridge-mobile--json-null
+                             (gethash id contacts)))
       (name . ,(magnus-bridge-mobile--truncate
                 (magnus-instance-name instance) 256))
       (directory . ,(magnus-bridge-mobile--truncate directory 4096))
       (project_id . ,(magnus-bridge-mobile--project-id directory))
       (provider . ,(magnus-bridge-mobile--symbol-name
                     (magnus-instance-provider instance) "claude"))
-      (model . nil)
+      (model . :null)
       (kind . ,(magnus-bridge-mobile--symbol-name
                 (if (fboundp 'magnus-instance-effective-kind)
                     (magnus-instance-effective-kind instance)
                   'interactive)
                 "interactive"))
       (status . ,status)
-      (health . ,(and health (magnus-bridge-mobile--symbol-name health)))
+      (health . ,(magnus-bridge-mobile--json-null
+                  (and health (magnus-bridge-mobile--symbol-name health))))
       (expertise . ,(magnus-bridge-mobile--expertise instance))
       (attention_count . ,(magnus-bridge-mobile--attention-count instance))
       (busy . ,(magnus-bridge-mobile--json-bool
                 (and (fboundp 'magnus-coord-agent-busy-p)
                      (ignore-errors
                        (magnus-coord-agent-busy-p instance)))))
-      (created_at . ,(magnus-bridge-mobile--timestamp
-                      (magnus-instance-created-at instance)))
-      (purged_at . ,(magnus-bridge-mobile--timestamp
-                     (magnus-instance-purged-at instance))))))
+      (created_at . ,(magnus-bridge-mobile--json-null
+                      (magnus-bridge-mobile--timestamp
+                       (magnus-instance-created-at instance))))
+      (purged_at . ,(magnus-bridge-mobile--json-null
+                     (magnus-bridge-mobile--timestamp
+                      (magnus-instance-purged-at instance)))))))
 
 (defun magnus-bridge-mobile--section-lines (text heading)
   "Return lines in TEXT under markdown HEADING until the next level-2 heading."
@@ -234,7 +242,7 @@
   "Return compact coordination summary for DIRECTORY."
   (let ((file (expand-file-name ".magnus-coord.md" directory)))
     (if (not (file-readable-p file))
-        '((available . :false) (updated_at . nil)
+        '((available . :false) (updated_at . :null)
           (active_work_count . 0) (decision_count . 0)
           (discovery_count . 0))
       (condition-case nil
@@ -259,13 +267,14 @@
                      (lambda (line) (string-match-p "^[[:space:]]*-[[:space:]]" line))
                      (magnus-bridge-mobile--section-lines text heading)))))
             `((available . t)
-              (updated_at . ,(magnus-bridge-mobile--timestamp
-                               (file-attribute-modification-time attrs)))
+              (updated_at . ,(magnus-bridge-mobile--json-null
+                              (magnus-bridge-mobile--timestamp
+                               (file-attribute-modification-time attrs))))
               (active_work_count . ,active)
               (decision_count . ,(funcall count-bullets "Decisions"))
               (discovery_count . ,(funcall count-bullets "Discoveries"))))
         (error
-         '((available . :false) (updated_at . nil)
+         '((available . :false) (updated_at . :null)
            (active_work_count . 0) (decision_count . 0)
            (discovery_count . 0)))))))
 
@@ -320,13 +329,17 @@
     `((id . ,(magnus-review-id review))
       (project_id . ,(magnus-bridge-mobile--project-id
                       (magnus-review-project-root review)))
-      (author_agent_id . ,(magnus-review-author-instance-id review))
-      (author_name . ,author-name)
-      (reviewer_agent_id . ,(magnus-bridge-mobile--reviewer-agent-id
-                             review instances))
-      (reviewer_name . ,(magnus-review-reviewer-name review))
-      (reviewer_provider . ,(magnus-bridge-mobile--symbol-name
-                             (magnus-review-reviewer-provider review)))
+      (author_agent_id . ,(magnus-bridge-mobile--json-null
+                           (magnus-review-author-instance-id review)))
+      (author_name . ,(magnus-bridge-mobile--json-null author-name))
+      (reviewer_agent_id . ,(magnus-bridge-mobile--json-null
+                             (magnus-bridge-mobile--reviewer-agent-id
+                              review instances)))
+      (reviewer_name . ,(magnus-bridge-mobile--json-null
+                         (magnus-review-reviewer-name review)))
+      (reviewer_provider . ,(magnus-bridge-mobile--json-null
+                             (magnus-bridge-mobile--symbol-name
+                              (magnus-review-reviewer-provider review))))
       (title . ,(magnus-bridge-mobile--truncate
                  (or task
                      (and author-name (format "Review of %s" author-name))
@@ -340,8 +353,9 @@
       (finding_count . ,(if latest
                             (magnus-review-round-finding-count latest)
                           0))
-      (updated_at . ,(magnus-bridge-mobile--timestamp
-                      (magnus-review-updated-at review))))))
+      (updated_at . ,(magnus-bridge-mobile--json-null
+                      (magnus-bridge-mobile--timestamp
+                       (magnus-review-updated-at review)))))))
 
 (defun magnus-bridge-mobile--read-report (review round result)
   "Return bounded markdown for REVIEW ROUND, falling back to RESULT summary."
@@ -387,9 +401,10 @@
             (state . ,(magnus-bridge-mobile--truncate
                        (magnus-bridge-mobile--symbol-name
                         (magnus-review-round-verdict round) "unknown") 64))
-            (created_at . ,(magnus-bridge-mobile--timestamp
-                            (or (magnus-review-round-completed-at round)
-                                (magnus-review-scope-created-at round))))
+            (created_at . ,(magnus-bridge-mobile--json-null
+                            (magnus-bridge-mobile--timestamp
+                             (or (magnus-review-round-completed-at round)
+                                 (magnus-review-scope-created-at round)))))
             (markdown . ,(magnus-bridge-mobile--read-report review round result))
             (findings . ,(vconcat
                           (mapcar #'magnus-bridge-mobile--finding findings)))))
@@ -537,7 +552,10 @@
                 generation (car queued) (cdr queued)))))
           ((memq code '(401 410))
            (setq magnus-bridge-mobile--queued nil)
-           (magnus-bridge--fail-rehello))))))))
+           (magnus-bridge--fail-rehello))
+          (t
+           (message "magnus-bridge: Mobile Magnus snapshot rejected (HTTP %s)"
+                    code))))))))
 
 (defun magnus-bridge-mobile--publish (generation)
   "Publish a changed projection for GENERATION."
