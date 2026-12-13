@@ -67,6 +67,22 @@ number of deliveries typed during this connection. Disable
 `magnus-bridge-mode` to disconnect Emacs; the shared Bridge daemon and any
 agents it hosts elsewhere keep running.
 
+### Mobile Magnus
+
+While the adapter lease is live, it also publishes a bounded read-only Magnus
+projection to Bridge. The phone's **Magnus** screen can show running, stopped,
+and archived agents, project/coordination counts, attention and DND state, and
+durable review summaries. Completed review round text and findings are served
+on demand rather than copied into the event stream.
+
+The projection is memory-only and lease-scoped. A daemon restart, expired
+lease, or disconnected Emacs is reported as unavailable instead of showing a
+stale roster. Full replacement snapshots are content-deduplicated, strictly
+ordered within each lease, and guarded by the same generation fence as the
+message transport. Phase 1 does not mutate Magnus; mobile archive, resume,
+steer, and review actions are intentionally reserved for a later allowlisted
+intent protocol.
+
 Pairing, tailnet exposure, daemon supervision, and emergency lockdown remain
 Bridge responsibilities:
 
