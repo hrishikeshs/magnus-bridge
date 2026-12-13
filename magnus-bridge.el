@@ -56,6 +56,7 @@
 (require 'subr-x)
 (require 'url)
 (require 'magnus-bridge-mobile)
+(require 'magnus-bridge-intents)
 
 ;; Late-bound Magnus API (default roster gatherer only), so this file
 ;; compiles and its transport logic runs under `emacs -Q' with stubs.
@@ -425,6 +426,7 @@ No user-visible messaging happens here; it is called every attest tick."
 Any in-flight timer or async callback captured the old generation and so
 becomes a no-op; the attest timer is cancelled and the lease dropped."
   (magnus-bridge-mobile-stop)
+  (magnus-bridge-intents-stop)
   (cl-incf magnus-bridge--generation)
   (when magnus-bridge--attest-timer
     (cancel-timer magnus-bridge--attest-timer)
@@ -548,6 +550,7 @@ never binds to the wrong instance."
 	    (magnus-bridge--start-trace-poll gen)
             (magnus-bridge--start-attest gen)
             (magnus-bridge-mobile-start gen)
+            (magnus-bridge-intents-start gen)
             (magnus-bridge--drain gen)
             (message "magnus-bridge: connected, hosting %d agent%s (ttl %ds)"
                      (length magnus-bridge--contacts)

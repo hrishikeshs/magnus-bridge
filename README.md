@@ -79,9 +79,15 @@ The projection is memory-only and lease-scoped. A daemon restart, expired
 lease, or disconnected Emacs is reported as unavailable instead of showing a
 stale roster. Full replacement snapshots are content-deduplicated, strictly
 ordered within each lease, and guarded by the same generation fence as the
-message transport. Phase 1 does not mutate Magnus; mobile archive, resume,
-steer, and review actions are intentionally reserved for a later allowlisted
-intent protocol.
+message transport.
+
+Mobile lifecycle controls use a separate versioned intent protocol. Bridge
+accepts only create, archive, resurrect, Claude suspend/resume, and explicit
+Do Not Disturb actions whose project and agent identifiers already exist in a
+fresh projection. The adapter never accepts raw paths, Elisp, or keystrokes.
+Receipts are durable and idempotent; process creation is at-most-once, so an
+ambiguous post-dispatch failure is surfaced as indeterminate instead of being
+automatically replayed.
 
 Pairing, tailnet exposure, daemon supervision, and emergency lockdown remain
 Bridge responsibilities:
