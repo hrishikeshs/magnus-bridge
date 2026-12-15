@@ -131,6 +131,7 @@
                        :read-state 'unread))
          (magnus-bridge--contacts
           '((:id "contact-running" :instance-id "agent-running")))
+         (magnus-bridge-mobile-workspace-roots nil)
          ;; Real Magnus stores instance ID strings in the attention queue.
          (magnus-attention-queue '("agent-running")))
     (unwind-protect
@@ -264,6 +265,100 @@
   (should (equal (alist-get 'id
                             (magnus-bridge-mobile--finding nil))
                  "finding")))
+
+(ert-deftest magnus-bridge-mobile-discovers-zero-agent-workspace-repos-safely ()
+  (let* ((root (make-temp-file "mbmt-ws-" t))
+         (outside (make-temp-file "mbmt-outside-" t))
+         (git-repo (expand-file-name "options-whisper" root))
+         (worktree-repo (expand-file-name "magnus-wt" root))
+         (plain-dir (expand-file-name "scratch-notes" root))
+         (hidden-dir (expand-file-name ".hidden-secret" root))
+         (regular-file (expand-file-name "README.md" root))
+         (symlink-dir (expand-file-name "escaped-link" root))
+         (magnus-bridge--contacts nil)
+         (magnus-attention-queue nil)
+         (magnus-bridge-mobile-workspace-roots
+          (list root (expand-file-name "nonexistent-root" root))))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".git" git-repo) t)
+          (make-directory worktree-repo t)
+          (with-temp-file (expand-file-name ".git" worktree-repo)
+            (insert "gitdir: /tmp/fake\n"))
+          (make-directory plain-dir t)
+          (make-directory hidden-dir t)
+          (with-temp-file regular-file
+            (insert "not a dir\n"))
+          (make-symbolic-link outside symlink-dir)
+          (cl-letf (((symbol-function 'magnus-instances-list) (lambda () nil))
+                    ((symbol-function 'magnus-review-list) (lambda () nil)))
+            (let* ((snapshot (magnus-bridge-mobile-build-snapshot))
+                   (projects (append (alist-get 'projects snapshot) nil))
+                   (names (sort (mapcar (lambda (p) (alist-get 'name p))
+                                        projects)
+                                #'string<)))
+              (should (= (length projects) 3))
+              (should (equal names
+                             '("magnus-wt" "options-whisper" "scratch-notes")))
+              (dolist (p projects)
+                (should (= (alist-get 'agent_count p) 0))
+                (should (= (alist-get 'active_count p) 0))))))
+      (delete-directory root t)
+      (delete-directory outside t))))
+
+(ert-deftest magnus-bridge-mobile-prioritizes-active-and-git-projects-under-cap ()
+  (let* ((root (make-temp-file "mbmt-cap-" t))
+         (live-dir (make-temp-file "mbmt-z-live-" t))
+         (git-dir (expand-file-name "z-git-repo" root))
+         (plain-a (expand-file-name "a-plain" root))
+         (plain-b (expand-file-name "b-plain" root))
+         (running (list :id "agent-z" :name "calm-wolf"
+                        :directory live-dir :provider 'agy :status 'running
+                        :created-at (seconds-to-time 100) :purged-at nil))
+         (magnus-bridge--contacts nil)
+         (magnus-attention-queue nil)
+         (magnus-bridge-mobile-workspace-roots (list root)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".git" git-dir) t)
+          (make-directory plain-a t)
+          (make-directory plain-b t)
+          ;; Under a tight cap of 2 projects, the active Magnus project MUST
+          ;; come first, followed by the .git repo ahead of alphabetically
+          ;; earlier plain folders.
+          (cl-letf (((symbol-value 'magnus-bridge-mobile--max-projects) 2)
+                    ((symbol-function 'magnus-instances-list)
+                     (lambda () (list running)))
+                    ((symbol-function 'magnus-instance-id)
+                     (lambda (i) (plist-get i :id)))
+                    ((symbol-function 'magnus-instance-name)
+                     (lambda (i) (plist-get i :name)))
+                    ((symbol-function 'magnus-instance-directory)
+                     (lambda (i) (plist-get i :directory)))
+                    ((symbol-function 'magnus-instance-provider)
+                     (lambda (i) (plist-get i :provider)))
+                    ((symbol-function 'magnus-instance-status)
+                     (lambda (i) (plist-get i :status)))
+                    ((symbol-function 'magnus-instance-created-at)
+                     (lambda (i) (plist-get i :created-at)))
+                    ((symbol-function 'magnus-instance-purged-at)
+                     (lambda (i) (plist-get i :purged-at)))
+                    ((symbol-function 'magnus-review-list) (lambda () nil)))
+            (let* ((snapshot (magnus-bridge-mobile-build-snapshot))
+                   (agents (append (alist-get 'agents snapshot) nil))
+                   (projects (append (alist-get 'projects snapshot) nil))
+                   (dirs (mapcar (lambda (p) (alist-get 'directory p))
+                                 projects)))
+              (should (= (length agents) 1))
+              (should (= (length projects) 2))
+              (should (member (magnus-bridge-mobile--canonical-directory
+                               live-dir)
+                              dirs))
+              (should (member (magnus-bridge-mobile--canonical-directory
+                               git-dir)
+                              dirs)))))
+      (delete-directory root t)
+      (delete-directory live-dir t))))
 
 (provide 'magnus-bridge-mobile-test)
 

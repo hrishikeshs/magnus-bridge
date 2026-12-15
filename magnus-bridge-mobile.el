@@ -75,10 +75,19 @@
   :type 'number
   :group 'magnus-bridge-mobile)
 
+(defcustom magnus-bridge-mobile-workspace-roots '("~/workspace")
+  "Parent directories scanned one level deep for candidate repositories.
+Real non-hidden, non-symlink child directories under existing roots are
+added to the exported Mobile Magnus project allowlist so new agents can
+be spawned into repositories that currently have zero Magnus instances."
+  :type '(repeat directory)
+  :group 'magnus-bridge-mobile)
+
 (defconst magnus-bridge-mobile--schema-version 1)
 (defconst magnus-bridge-mobile--max-agents 500)
 (defconst magnus-bridge-mobile--max-reviews 500)
 (defconst magnus-bridge-mobile--max-projects 250)
+(defconst magnus-bridge-mobile--max-root-entries 512)
 (defconst magnus-bridge-mobile--max-rounds 100)
 (defconst magnus-bridge-mobile--max-findings 500)
 (defconst magnus-bridge-mobile--max-expertise 32)
@@ -147,6 +156,48 @@
 (defun magnus-bridge-mobile--project-id (directory)
   "Return stable project identity for DIRECTORY."
   (secure-hash 'sha256 (magnus-bridge-mobile--canonical-directory directory)))
+
+(defun magnus-bridge-mobile--real-directory-p (path)
+  "Return non-nil when PATH names an existing non-symlink directory."
+  (and (stringp path)
+       (not (string-empty-p path))
+       (ignore-errors
+         (and (not (file-symlink-p path))
+              (file-directory-p path)))))
+
+(defun magnus-bridge-mobile--git-repo-p (directory)
+  "Return non-nil when DIRECTORY contains a `.git' directory or worktree file."
+  (let ((git (expand-file-name ".git" directory)))
+    (ignore-errors
+      (and (not (file-symlink-p git))
+           (file-exists-p git)))))
+
+(defun magnus-bridge-mobile--discover-workspace-directories ()
+  "Return prioritized one-level child directories under workspace roots."
+  (let (git-dirs other-dirs)
+    (dolist (raw-root magnus-bridge-mobile-workspace-roots)
+      (when (stringp raw-root)
+        (let ((expanded (ignore-errors
+                          (directory-file-name (expand-file-name raw-root)))))
+          (when (and expanded
+                     (not (member expanded '("" "/")))
+                     (magnus-bridge-mobile--real-directory-p expanded))
+            (let ((entries
+                   (condition-case nil
+                       (seq-take (directory-files expanded nil "\\`[^.]")
+                                 magnus-bridge-mobile--max-root-entries)
+                     (error nil))))
+              (dolist (name entries)
+                (let ((child (expand-file-name name expanded)))
+                  (when (magnus-bridge-mobile--real-directory-p child)
+                    (let ((canonical
+                           (magnus-bridge-mobile--canonical-directory child)))
+                      (if (magnus-bridge-mobile--git-repo-p canonical)
+                          (push canonical git-dirs)
+                        (push canonical other-dirs)))))))))))
+    (delete-dups
+     (append (sort git-dirs #'string<)
+             (sort other-dirs #'string<)))))
 
 (defun magnus-bridge-mobile--contact-map ()
   "Return Magnus instance ID to Bridge contact ID mapping."
@@ -445,20 +496,24 @@
                                 (seq-take (magnus-review-list)
                                           magnus-bridge-mobile--max-reviews)
                               nil))
+         (active-directories
+          (sort
+           (delete-dups
+            (append
+             (mapcar (lambda (instance)
+                       (magnus-bridge-mobile--canonical-directory
+                        (magnus-instance-directory instance)))
+                     all-instances)
+             (mapcar (lambda (review)
+                       (magnus-bridge-mobile--canonical-directory
+                        (magnus-review-project-root review)))
+                     candidate-reviews)))
+           #'string<))
+         (discovered-directories
+          (magnus-bridge-mobile--discover-workspace-directories))
          (directories
           (seq-take
-           (sort
-            (delete-dups
-             (append
-              (mapcar (lambda (instance)
-                        (magnus-bridge-mobile--canonical-directory
-                         (magnus-instance-directory instance)))
-                      all-instances)
-              (mapcar (lambda (review)
-                        (magnus-bridge-mobile--canonical-directory
-                         (magnus-review-project-root review)))
-                      candidate-reviews)))
-            #'string<)
+           (delete-dups (append active-directories discovered-directories))
            magnus-bridge-mobile--max-projects))
          (allowed (make-hash-table :test #'equal))
          (_ (dolist (directory directories)
